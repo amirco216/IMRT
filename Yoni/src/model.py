@@ -230,31 +230,44 @@ class Model:
 
     def initialize_constraint_3b(self):
         """
-        Initializes the constraint 3b.
+        Initializes the constraint 3b for both fractions independently.
         """
         if self._debug:
-            A1 = -1 * csc_matrix(np.ones((self._debug_n, 1)))
-            A2 = csc_matrix(np.diag(self._preprocessor.phi_underbar_1[:self._debug_n]))
-            blocks = [A1, A2]
+            A1_col = -1 * csc_matrix(np.ones((self._debug_n, 1)))
+
+            # Matrix for Fraction 1
+            A2_frac1 = csc_matrix(np.diag(self._preprocessor.phi_underbar_1[:self._debug_n]))
+            A_1 = hstack([A1_col, A2_frac1], format="csc")
+
+            # Matrix for Fraction 2
+            A2_frac2 = csc_matrix(np.diag(self._preprocessor.phi_underbar_2[:self._debug_n]))
+            A_2 = hstack([A1_col, A2_frac2], format="csc")
+
         else:
-            A1 = -1 * csc_matrix(np.ones((self._T, 1)))
-            A2 = csc_matrix(np.diag(self._preprocessor.phi_underbar_1))
-            blocks = [A1, A2]
+            A1_col = -1 * csc_matrix(np.ones((self._T, 1)))
 
-        A = hstack(blocks, format="csc")
+            # Matrix for Fraction 1
+            A2_frac1 = csc_matrix(np.diag(self._preprocessor.phi_underbar_1))
+            A_1 = hstack([A1_col, A2_frac1], format="csc")
 
+            # Matrix for Fraction 2
+            A2_frac2 = csc_matrix(np.diag(self._preprocessor.phi_underbar_2))
+            A_2 = hstack([A1_col, A2_frac2], format="csc")
+
+        # Define variables for both fractions
         var_list_1 = [self._d_underbar_F] + self._dose_tumor_voxels[0].tolist()
         y_1 = gp.MVar.fromlist(var_list_1)
 
         var_list_2 = [self._d_underbar_F] + self._dose_tumor_voxels[1].tolist()
         y_2 = gp.MVar.fromlist(var_list_2)
 
+        # Add constraints using the respective matrices
         if self._debug:
-            self._model.addMConstr(A, y_1, GRB.GREATER_EQUAL, np.zeros(self._debug_n), name="constraint_3b_1")
-            self._model.addMConstr(A, y_2, GRB.GREATER_EQUAL, np.zeros(self._debug_n), name="constraint_3b_2")
+            self._model.addMConstr(A_1, y_1, GRB.GREATER_EQUAL, np.zeros(self._debug_n), name="constraint_3b_1")
+            self._model.addMConstr(A_2, y_2, GRB.GREATER_EQUAL, np.zeros(self._debug_n), name="constraint_3b_2")
         else:
-            self._model.addMConstr(A, y_1, GRB.GREATER_EQUAL, np.zeros(self._T), name="constraint_3b_1")
-            self._model.addMConstr(A, y_2, GRB.GREATER_EQUAL, np.zeros(self._T), name="constraint_3b_2")
+            self._model.addMConstr(A_1, y_1, GRB.GREATER_EQUAL, np.zeros(self._T), name="constraint_3b_1")
+            self._model.addMConstr(A_2, y_2, GRB.GREATER_EQUAL, np.zeros(self._T), name="constraint_3b_2")
 
     def initialize_constraint_3c1(self):
         """
