@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="PublishConfigData" autoUpload="Always" serverName="amir.cohen@gold-srv2.iem.technion.ac.il:22 agent" remoteFilesAllowedToDisappearOnAutoupload="false">
+    <serverData>
+      <paths name="amir.cohen@gold-srv2.iem.technion.ac.il:22 agent">
+        <serverdata>
+          <mappings>
+            <mapping deploy="/data/home/amir.cohen/Summer_Project" local="$PROJECT_DIR$" />
+          </mappings>
+        </serverdata>
+      </paths>
+      <paths name="amir.cohen@optim-srv1.iem.technion.ac.il">
+        <serverdata>
+          <mappings>
+            <mapping deploy="/data/home/amir.cohen/Summer_Project" local="$PROJECT_DIR$" web="/" />
+          </mappings>
+        </serverdata>
+      </paths>
+    </serverData>
+    <option name="myAutoUpload" value="ALWAYS" />
+  </component>
+</project>

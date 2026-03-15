@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="WebServers">
+    <option name="servers">
+      <webServer id="8540a7d0-5244-45da-8346-5473b44dba1c" name="amir.cohen@optim-srv1.iem.technion.ac.il">
+        <fileTransfer accessType="SFTP" host="optim-srv1.iem.technion.ac.il" port="22" sshConfigId="5b70ddb7-4fb0-4027-a67a-fdb2532231f5" sshConfig="amir.cohen@optim-srv1.iem.technion.ac.il:22 agent" authAgent="true">
+          <advancedOptions>
+            <advancedOptions dataProtectionLevel="Private" passiveMode="true" shareSSLContext="true" />
+          </advancedOptions>
+        </fileTransfer>
+      </webServer>
+    </option>
+  </component>
+</project>
