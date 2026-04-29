@@ -1,5 +1,5 @@
 from preprocessor import Preprocessor
-from config import OptimizationParameters
+from config import OptimizationParameters, ProjectionParameters
 import time
 
 import gurobipy as gp
@@ -14,9 +14,10 @@ logger = logging.getLogger(__name__)
 
 class Model:
     def __init__(self, preprocessor: Preprocessor, optimization_parameters: OptimizationParameters,
-                 debug: bool = False):
+                 projection_parameters: ProjectionParameters,debug: bool = False):
         self._preprocessor = preprocessor
         self._optimization_parameters = optimization_parameters
+        self._projection_parameters = projection_parameters
         self._debug = debug
         self._debug_n = self._optimization_parameters.debug_n
         self._D = self._preprocessor.D  # D is a matrix of shape (number_of_voxels, number_of_beamlets), number_of_voxels includes healthy organ as well as tumor voxels
@@ -28,6 +29,7 @@ class Model:
         self._H_3 = self._preprocessor.H_3_voxels.shape[0]  # H_3 is the number of voxels in organ 3
         self._N = self._optimization_parameters.N  # N is the number of fractions (this implementation supports only N=2)
         self._mu_F = self._optimization_parameters.mu_F  # mu_F - fractional homogeneity parameter
+        self._mu = self._optimization_parameters.mu  # mu - homogeneity parameter
         # Yoni Code: self._d_bar_F = self._optimization_parameters.d   # d_bar_F is the maximum fractional radiation dose
         self.d_bar_F_organ_1 = self._optimization_parameters.d_bar_F_organ_1  # d_bar_F_organ_1 is the maximum fractional radiation dose for organ 1
         self.d_bar_F_organ_2 = self._optimization_parameters.d_bar_F_organ_2  # d_bar_F_organ_2 is the maximum fractional radiation dose for organ 2
@@ -76,7 +78,6 @@ class Model:
                                                   range(self._T)}
             self._voxels_already_considered_c2 = {f"{v}": (np.array([], dtype=int), np.array([], dtype=int)) for v in
                                                   range(self._T)}
-
     def initialize_beamlet_intensity_variables(self):
         x = self._model.addMVar(shape=(self._N, self._n), lb=0.0, name="x")
         logger.model(f"Initialized {self._N}x{self._n} beamlet intensity variables")
@@ -617,162 +618,92 @@ class Model:
         Given the current solution, evaluates it and adds the most violated constraints to the model.
         """
         number_of_constraints_added = 0
+        tol = 1e-6  # Tolerance to prevent infinite loops from floating-point inaccuracies
+
         if self._debug:
             logger.model(f"Building constraint 3c1 for {self._debug_n} tumor voxels...")
+            iterable_range = range(self._debug_n)
         else:
             logger.model(f"Building constraint 3c1 for {self._T} tumor voxels...")
+            iterable_range = range(self._T)
 
-        if self._debug:
-            for v in range(self._debug_n):
+        for v in iterable_range:
+            if not self._debug and v % 100 == 0:
+                logger.model(f"Constraint 3c1 progress: {v}/{self._T} voxels processed")
+            elif self._debug:
                 logger.model(f"Constraint 3c1 progress: {v}/{self._debug_n} voxels processed")
-                v1_old, v2_old = self._voxels_already_considered_c1[f"{v}"]
-                # ======== Fraction 1 =========
-                indices_to_consider_1 = np.setdiff1d(self._indices,
-                                                     v1_old)  # avoiding re-evaluating already added constraints
-                k1 = indices_to_consider_1.shape[0]
-                A1 = self._preprocessor.phi_bar_1[v] * csc_matrix(np.ones((k1, 1)))
-                A2 = -self._mu_F * diags(self._preprocessor.M_3c1_1[indices_to_consider_1, v].toarray().flatten())
 
-                blocks = [A1, A2]
-                A = hstack(blocks, format="csc")
+            v1_old, v2_old = self._voxels_already_considered_c1[f"{v}"]
 
-                indices = np.concatenate((np.array([v]), indices_to_consider_1))
-                y_1 = self._dose_tumor_voxels[0][indices]
-                y_1_value = y_1.X
+            # ======== Fraction 1 =========
+            indices_to_consider_1 = np.setdiff1d(self._indices, v1_old)
+            k1 = indices_to_consider_1.shape[0]
+            A1 = self._preprocessor.phi_bar_1[v] * csc_matrix(np.ones((k1, 1)))
+            A2 = -self._mu_F * diags(self._preprocessor.M_3c1_1[indices_to_consider_1, v].toarray().flatten())
 
-                constraint_lhs_1 = (A @ y_1_value).flatten()  # constraint lhs
+            blocks = [A1, A2]
+            A = hstack(blocks, format="csc")
 
-                mask_1 = constraint_lhs_1 > 0  # mask of positive constraint lhs
-                violated_indices_1 = np.where(mask_1)[0]
-                violated_lhs_1 = constraint_lhs_1[violated_indices_1]
+            indices = np.concatenate((np.array([v]), indices_to_consider_1))
+            y_1 = self._dose_tumor_voxels[0][indices]
+            y_1_value = y_1.X
 
-                l_1 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_1.shape[0])
-                top_l_indices_1 = np.argsort(violated_lhs_1)[-l_1:]
-                most_violated_indices_1 = violated_indices_1[top_l_indices_1]
+            constraint_lhs_1 = (A @ y_1_value).flatten()  # constraint lhs
 
-                v1_new = np.concatenate((v1_old, indices_to_consider_1))
+            mask_1 = constraint_lhs_1 > tol  # mask of positive constraint lhs
+            violated_indices_1 = np.where(mask_1)[0]
+            violated_lhs_1 = constraint_lhs_1[violated_indices_1]
 
-                r_1 = most_violated_indices_1.shape[0]
+            l_1 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_1.shape[0])
+            top_l_indices_1 = np.argsort(violated_lhs_1)[-l_1:]
+            most_violated_indices_1 = violated_indices_1[top_l_indices_1]
 
-                if r_1 > 0:
-                    number_of_constraints_added += r_1
-                    self._model.addMConstr(A[most_violated_indices_1], y_1, GRB.LESS_EQUAL, np.zeros(r_1),
-                                           name=f"constraint_3c1_1_{v}")
+            # FIX: Only mark the specific constraints we actually added to the model
+            v1_new = np.concatenate((v1_old, indices_to_consider_1[most_violated_indices_1]))
 
-                # ======== Fraction 2 =========
-                indices_to_consider_2 = np.setdiff1d(self._indices,
-                                                     v2_old)  # avoiding re-evaluating already added constraints
-                k2 = indices_to_consider_2.shape[0]
-                B1 = self._preprocessor.phi_bar_2[v] * csc_matrix(np.ones((k2, 1)))
-                B2 = -self._mu_F * diags(self._preprocessor.M_3c1_2[indices_to_consider_2, v].toarray().flatten())
+            r_1 = most_violated_indices_1.shape[0]
 
-                blocks = [B1, B2]
-                B = hstack(blocks, format="csc")
+            if r_1 > 0:
+                number_of_constraints_added += r_1
+                self._model.addMConstr(A[most_violated_indices_1], y_1, GRB.LESS_EQUAL, np.zeros(r_1),
+                                       name=f"constraint_3c1_1_{v}")
 
-                indices = np.concatenate((np.array([v]), indices_to_consider_2))
-                y_2 = self._dose_tumor_voxels[1][indices]
-                y_2_value = y_2.X
+            # ======== Fraction 2 =========
+            indices_to_consider_2 = np.setdiff1d(self._indices, v2_old)
+            k2 = indices_to_consider_2.shape[0]
+            B1 = self._preprocessor.phi_bar_2[v] * csc_matrix(np.ones((k2, 1)))
+            B2 = -self._mu_F * diags(self._preprocessor.M_3c1_2[indices_to_consider_2, v].toarray().flatten())
 
-                constraint_lhs_2 = (B @ y_2_value).flatten()  # constraint lhs
+            blocks = [B1, B2]
+            B = hstack(blocks, format="csc")
 
-                mask_2 = constraint_lhs_2 > 0  # mask of positive constraint lhs
-                violated_indices_2 = np.where(mask_2)[0]
-                violated_lhs_2 = constraint_lhs_2[violated_indices_2]
+            indices = np.concatenate((np.array([v]), indices_to_consider_2))
+            y_2 = self._dose_tumor_voxels[1][indices]
+            y_2_value = y_2.X
 
-                l_2 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_2.shape[0])
-                top_l_indices_2 = np.argsort(violated_lhs_2)[-l_2:]
-                most_violated_indices_2 = violated_indices_2[top_l_indices_2]
+            constraint_lhs_2 = (B @ y_2_value).flatten()  # constraint lhs
 
-                v2_new = np.concatenate((v2_old, indices_to_consider_2))
+            mask_2 = constraint_lhs_2 > tol  # mask of positive constraint lhs
+            violated_indices_2 = np.where(mask_2)[0]
+            violated_lhs_2 = constraint_lhs_2[violated_indices_2]
 
-                r_2 = most_violated_indices_2.shape[0]
+            l_2 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_2.shape[0])
+            top_l_indices_2 = np.argsort(violated_lhs_2)[-l_2:]
+            most_violated_indices_2 = violated_indices_2[top_l_indices_2]
 
-                if r_2 > 0:
-                    number_of_constraints_added += r_2
-                    self._model.addMConstr(B[most_violated_indices_2], y_2, GRB.LESS_EQUAL, np.zeros(r_2),
-                                           name=f"constraint_3c1_2_{v}")
+            # FIX: Only mark the specific constraints we actually added to the model
+            v2_new = np.concatenate((v2_old, indices_to_consider_2[most_violated_indices_2]))
 
-                self._voxels_already_considered_c1[f"{v}"] = (v1_new, v2_new)
+            r_2 = most_violated_indices_2.shape[0]
 
-            logger.model("Constraint 3c1 completed.")
+            if r_2 > 0:
+                number_of_constraints_added += r_2
+                self._model.addMConstr(B[most_violated_indices_2], y_2, GRB.LESS_EQUAL, np.zeros(r_2),
+                                       name=f"constraint_3c1_2_{v}")
 
-        else:
+            self._voxels_already_considered_c1[f"{v}"] = (v1_new, v2_new)
 
-            for v in range(self._T):
-                if v % 100 == 0:  # Log progress every 100 voxels
-                    logger.model(f"Constraint 3c1 progress: {v}/{self._T} voxels processed")
-
-                v1_old, v2_old = self._voxels_already_considered_c1[f"{v}"]
-                # ======== Fraction 1 =========
-                indices_to_consider_1 = np.setdiff1d(self._indices,
-                                                     v1_old)  # avoiding re-evaluating already added constraints
-                k1 = indices_to_consider_1.shape[0]
-                A1 = self._preprocessor.phi_bar_1[v] * csc_matrix(np.ones((k1, 1)))
-                A2 = -self._mu_F * diags(self._preprocessor.M_3c1_1[indices_to_consider_1, v].toarray().flatten())
-
-                blocks = [A1, A2]
-                A = hstack(blocks, format="csc")
-
-                indices = np.concatenate((np.array([v]), indices_to_consider_1))
-                y_1 = self._dose_tumor_voxels[0][indices]
-                y_1_value = y_1.X
-
-                constraint_lhs_1 = (A @ y_1_value).flatten()  # constraint lhs
-
-                mask_1 = constraint_lhs_1 > 0  # mask of positive constraint lhs
-                violated_indices_1 = np.where(mask_1)[0]
-                violated_lhs_1 = constraint_lhs_1[violated_indices_1]
-
-                l_1 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_1.shape[0])
-                top_l_indices_1 = np.argsort(violated_lhs_1)[-l_1:]
-                most_violated_indices_1 = violated_indices_1[top_l_indices_1]
-
-                v1_new = np.concatenate((v1_old, indices_to_consider_1))
-
-                r_1 = most_violated_indices_1.shape[0]
-
-                if r_1 > 0:
-                    number_of_constraints_added += r_1
-                    self._model.addMConstr(A[most_violated_indices_1], y_1, GRB.LESS_EQUAL, np.zeros(r_1),
-                                           name=f"constraint_3c1_1_{v}")
-
-                # ======== Fraction 2 =========
-                indices_to_consider_2 = np.setdiff1d(self._indices,
-                                                     v2_old)  # avoiding re-evaluating already added constraints
-                k2 = indices_to_consider_2.shape[0]
-                B1 = self._preprocessor.phi_bar_2[v] * csc_matrix(np.ones((k2, 1)))
-                B2 = -self._mu_F * diags(self._preprocessor.M_3c1_2[indices_to_consider_2, v].toarray().flatten())
-
-                blocks = [B1, B2]
-                B = hstack(blocks, format="csc")
-
-                indices = np.concatenate((np.array([v]), indices_to_consider_2))
-                y_2 = self._dose_tumor_voxels[1][indices]
-                y_2_value = y_2.X
-
-                constraint_lhs_2 = (B @ y_2_value).flatten()  # constraint lhs
-
-                mask_2 = constraint_lhs_2 > 0  # mask of positive constraint lhs
-                violated_indices_2 = np.where(mask_2)[0]
-                violated_lhs_2 = constraint_lhs_2[violated_indices_2]
-
-                l_2 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_2.shape[0])
-                top_l_indices_2 = np.argsort(violated_lhs_2)[-l_2:]
-                most_violated_indices_2 = violated_indices_2[top_l_indices_2]
-
-                v2_new = np.concatenate((v2_old, indices_to_consider_2))
-
-                r_2 = most_violated_indices_2.shape[0]
-
-                if r_2 > 0:
-                    number_of_constraints_added += r_2
-                    self._model.addMConstr(B[most_violated_indices_2], y_2, GRB.LESS_EQUAL, np.zeros(r_2),
-                                           name=f"constraint_3c1_2_{v}")
-
-                self._voxels_already_considered_c1[f"{v}"] = (v1_new, v2_new)
-
-            logger.model("Constraint 3c1 completed.")
-
+        logger.model("Constraint 3c1 completed.")
         return number_of_constraints_added
 
     def evaluate_constraint_3c2(self) -> int:
@@ -780,160 +711,187 @@ class Model:
         Initializes the constraint 3c2.
         """
         number_of_constraints_added = 0
+        tol = 1e-6  # Tolerance to prevent infinite loops from floating-point inaccuracies
+
         if self._debug:
             logger.model(f"Building constraint 3c2 for {self._debug_n} tumor voxels...")
+            iterable_range = range(self._debug_n)
         else:
             logger.model(f"Building constraint 3c2 for {self._T} tumor voxels...")
+            iterable_range = range(self._T)
 
-        if self._debug:
-            for v in range(self._debug_n):
+        for v in iterable_range:
+            if not self._debug and v % 100 == 0:
+                logger.model(f"Constraint 3c2 progress: {v}/{self._T} voxels processed")
+            elif self._debug:
                 logger.model(f"Constraint 3c2 progress: {v}/{self._debug_n} voxels processed")
-                v1_old, v2_old = self._voxels_already_considered_c2[f"{v}"]
 
-                # ======== Fraction 1 =========
-                indices_to_consider_1 = np.setdiff1d(self._indices,
-                                                     v1_old)  # avoiding re-evaluating already added constraints
-                A1 = self._preprocessor.M_3c2_1[indices_to_consider_1, v]
-                A2 = -self._mu_F * diags(self._preprocessor.phi_bar_1[indices_to_consider_1])
+            v1_old, v2_old = self._voxels_already_considered_c2[f"{v}"]
 
-                blocks = [A1, A2]
-                A = hstack(blocks, format="csc")
+            # ======== Fraction 1 =========
+            indices_to_consider_1 = np.setdiff1d(self._indices, v1_old)
+            A1 = self._preprocessor.M_3c2_1[indices_to_consider_1, v]
+            A2 = -self._mu_F * diags(self._preprocessor.phi_bar_1[indices_to_consider_1])
 
-                indices = np.concatenate((np.array([v]), indices_to_consider_1))
-                y_1 = self._dose_tumor_voxels[0][indices]
-                y_1_value = y_1.X
+            blocks = [A1, A2]
+            A = hstack(blocks, format="csc")
 
-                constraint_lhs_1 = (A @ y_1_value).flatten()  # constraint lhs
+            indices = np.concatenate((np.array([v]), indices_to_consider_1))
+            y_1 = self._dose_tumor_voxels[0][indices]
+            y_1_value = y_1.X
 
-                mask_1 = constraint_lhs_1 > 0  # mask of positive constraint lhs
-                violated_indices_1 = np.where(mask_1)[0]
-                violated_lhs_1 = constraint_lhs_1[violated_indices_1]
+            constraint_lhs_1 = (A @ y_1_value).flatten()  # constraint lhs
 
-                l_1 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_1.shape[0])
-                top_l_indices_1 = np.argsort(violated_lhs_1)[-l_1:]
-                most_violated_indices_1 = violated_indices_1[top_l_indices_1]
+            mask_1 = constraint_lhs_1 > tol  # mask of positive constraint lhs
+            violated_indices_1 = np.where(mask_1)[0]
+            violated_lhs_1 = constraint_lhs_1[violated_indices_1]
 
-                v1_new = np.concatenate((v1_old, indices_to_consider_1))
+            l_1 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_1.shape[0])
+            top_l_indices_1 = np.argsort(violated_lhs_1)[-l_1:]
+            most_violated_indices_1 = violated_indices_1[top_l_indices_1]
 
-                r_1 = most_violated_indices_1.shape[0]
+            # FIX: Only mark the specific constraints we actually added to the model
+            v1_new = np.concatenate((v1_old, indices_to_consider_1[most_violated_indices_1]))
 
-                if r_1 > 0:
-                    number_of_constraints_added += r_1
-                    self._model.addMConstr(A[most_violated_indices_1], y_1, GRB.LESS_EQUAL, np.zeros(r_1),
-                                           name=f"constraint_3c2_1_{v}")
+            r_1 = most_violated_indices_1.shape[0]
 
-                # ======== Fraction 2 =========
-                indices_to_consider_2 = np.setdiff1d(self._indices,
-                                                     v2_old)  # avoiding re-evaluating already added constraints
-                B1 = self._preprocessor.M_3c2_2[indices_to_consider_2, v]
-                B2 = -self._mu_F * diags(self._preprocessor.phi_bar_2[indices_to_consider_2])
+            if r_1 > 0:
+                number_of_constraints_added += r_1
+                self._model.addMConstr(A[most_violated_indices_1], y_1, GRB.LESS_EQUAL, np.zeros(r_1),
+                                       name=f"constraint_3c2_1_{v}")
 
-                blocks = [B1, B2]
-                B = hstack(blocks, format="csc")
+            # ======== Fraction 2 =========
+            indices_to_consider_2 = np.setdiff1d(self._indices, v2_old)
+            B1 = self._preprocessor.M_3c2_2[indices_to_consider_2, v]
+            B2 = -self._mu_F * diags(self._preprocessor.phi_bar_2[indices_to_consider_2])
 
-                indices = np.concatenate((np.array([v]), indices_to_consider_2))
-                y_2 = self._dose_tumor_voxels[1][indices]
-                y_2_value = y_2.X
+            blocks = [B1, B2]
+            B = hstack(blocks, format="csc")
 
-                constraint_lhs_2 = (B @ y_2_value).flatten()  # constraint lhs
+            indices = np.concatenate((np.array([v]), indices_to_consider_2))
+            y_2 = self._dose_tumor_voxels[1][indices]
+            y_2_value = y_2.X
 
-                mask_2 = constraint_lhs_2 > 0  # mask of positive constraint lhs
-                violated_indices_2 = np.where(mask_2)[0]
-                violated_lhs_2 = constraint_lhs_2[violated_indices_2]
+            constraint_lhs_2 = (B @ y_2_value).flatten()  # constraint lhs
 
-                l_2 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_2.shape[0])
-                top_l_indices_2 = np.argsort(violated_lhs_2)[-l_2:]
-                most_violated_indices_2 = violated_indices_2[top_l_indices_2]
+            mask_2 = constraint_lhs_2 > tol  # mask of positive constraint lhs
+            violated_indices_2 = np.where(mask_2)[0]
+            violated_lhs_2 = constraint_lhs_2[violated_indices_2]
 
-                v2_new = np.concatenate((v2_old, indices_to_consider_2))
+            l_2 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_2.shape[0])
+            top_l_indices_2 = np.argsort(violated_lhs_2)[-l_2:]
+            most_violated_indices_2 = violated_indices_2[top_l_indices_2]
 
-                r_2 = most_violated_indices_2.shape[0]
+            # FIX: Only mark the specific constraints we actually added to the model
+            v2_new = np.concatenate((v2_old, indices_to_consider_2[most_violated_indices_2]))
 
-                if r_2 > 0:
-                    number_of_constraints_added += r_2
-                    self._model.addMConstr(B[most_violated_indices_2], y_2, GRB.LESS_EQUAL, np.zeros(r_2),
-                                           name=f"constraint_3c2_2_{v}")
+            r_2 = most_violated_indices_2.shape[0]
 
-                self._voxels_already_considered_c2[f"{v}"] = (v1_new, v2_new)
+            if r_2 > 0:
+                number_of_constraints_added += r_2
+                self._model.addMConstr(B[most_violated_indices_2], y_2, GRB.LESS_EQUAL, np.zeros(r_2),
+                                       name=f"constraint_3c2_2_{v}")
 
-            logger.model("Constraint 3c2 completed.")
-        else:
-            for v in range(self._T):
-                if v % 100 == 0:  # Log progress every 100 voxels
-                    logger.model(f"Constraint 3c2 progress: {v}/{self._T} voxels processed")
+            self._voxels_already_considered_c2[f"{v}"] = (v1_new, v2_new)
 
-                v1_old, v2_old = self._voxels_already_considered_c2[f"{v}"]
-                # ======== Fraction 1 =========
-                indices_to_consider_1 = np.setdiff1d(self._indices,
-                                                     v1_old)  # avoiding re-evaluating already added constraints
-                A1 = self._preprocessor.M_3c2_1[indices_to_consider_1, v]
-                A2 = -self._mu_F * diags(self._preprocessor.phi_bar_1[indices_to_consider_1])
-
-                blocks = [A1, A2]
-                A = hstack(blocks, format="csc")
-
-                indices = np.concatenate((np.array([v]), indices_to_consider_1))
-                y_1 = self._dose_tumor_voxels[0][indices]
-                y_1_value = y_1.X
-
-                constraint_lhs_1 = (A @ y_1_value).flatten()  # constraint lhs
-
-                mask_1 = constraint_lhs_1 > 0  # mask of positive constraint lhs
-                violated_indices_1 = np.where(mask_1)[0]
-                violated_lhs_1 = constraint_lhs_1[violated_indices_1]
-
-                l_1 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_1.shape[0])
-                top_l_indices_1 = np.argsort(violated_lhs_1)[-l_1:]
-                most_violated_indices_1 = violated_indices_1[top_l_indices_1]
-
-                v1_new = np.concatenate((v1_old, indices_to_consider_1))
-
-                r_1 = most_violated_indices_1.shape[0]
-
-                if r_1 > 0:
-                    number_of_constraints_added += r_1
-                    self._model.addMConstr(A[most_violated_indices_1], y_1, GRB.LESS_EQUAL, np.zeros(r_1),
-                                           name=f"constraint_3c2_1_{v}")
-
-                # ======== Fraction 2 =========
-                indices_to_consider_2 = np.setdiff1d(self._indices,
-                                                     v2_old)  # avoiding re-evaluating already added constraints
-                B1 = self._preprocessor.M_3c2_2[indices_to_consider_2, v]
-                B2 = -self._mu_F * diags(self._preprocessor.phi_bar_2[indices_to_consider_2])
-
-                blocks = [B1, B2]
-                B = hstack(blocks, format="csc")
-
-                indices = np.concatenate((np.array([v]), indices_to_consider_2))
-                y_2 = self._dose_tumor_voxels[1][indices]
-                y_2_value = y_2.X
-
-                constraint_lhs_2 = (B @ y_2_value).flatten()  # constraint lhs
-
-                mask_2 = constraint_lhs_2 > 0  # mask of positive constraint lhs
-                violated_indices_2 = np.where(mask_2)[0]
-                violated_lhs_2 = constraint_lhs_2[violated_indices_2]
-
-                l_2 = min(self._optimization_parameters.n_most_violated_constraints, violated_lhs_2.shape[0])
-                top_l_indices_2 = np.argsort(violated_lhs_2)[-l_2:]
-                most_violated_indices_2 = violated_indices_2[top_l_indices_2]
-
-                v2_new = np.concatenate((v2_old, indices_to_consider_2))
-
-                r_2 = most_violated_indices_2.shape[0]
-
-                if r_2 > 0:
-                    number_of_constraints_added += r_2
-                    self._model.addMConstr(B[most_violated_indices_2], y_2, GRB.LESS_EQUAL, np.zeros(r_2),
-                                           name=f"constraint_3c2_2_{v}")
-
-                self._voxels_already_considered_c2[f"{v}"] = (v1_new, v2_new)
-
-            logger.model("Constraint 3c2 completed.")
-
+        logger.model("Constraint 3c2 completed.")
         return number_of_constraints_added
 
-    def row_generation_model_solver(self) -> None:
+    def evaluate_inter_fraction_homogeneity(self) -> int:
+        """
+        Evaluates the inter-fractional homogeneity constraint across all pairs of tumor voxels.
+        Adds the most violated constraints using a two-pass memory-efficient approach.
+        """
+        number_of_constraints_added = 0
+        tol = self._optimization_parameters.eps
+        mu = self._optimization_parameters.mu
+        N = 2  # Hardcoded for 2 fractions, change if dynamic
+        master_env = self._env
+        master_env.setParam('OutputFlag', 0)
+        if self._debug:
+            logger.model(f"Building inter-fractional homogeneity for {self._debug_n} voxels...")
+            iterable_range = range(self._debug_n)
+        else:
+            logger.model(f"Building inter-fractional homogeneity for {self._T} voxels...")
+            iterable_range = range(self._T)
+
+        d_1_val = self._dose_tumor_voxels[0].X
+        d_2_val = self._dose_tumor_voxels[1].X
+
+        # --- PASS 1: Identify violations without extracting primal variables ---
+        violations = []
+        voxels = max(iterable_range)+1
+        for v in iterable_range:
+            if v%100 == 0:
+                logger.model(f"Inter-fractional progress: {v}/{voxels} reference voxels processed")
+
+            d_v = np.array([d_1_val[v], d_2_val[v]])
+            phi_bar_v = np.array([self._preprocessor.phi_bar_1[v], self._preprocessor.phi_bar_2[v]])
+            phi_underbar_v = np.array([self._preprocessor.phi_underbar_1[v], self._preprocessor.phi_underbar_2[v]])
+
+            for u in iterable_range:
+                if v == u:
+                    continue
+
+                d_u = np.array([d_1_val[u], d_2_val[u]])
+                phi_bar_u = np.array([self._preprocessor.phi_bar_1[u], self._preprocessor.phi_bar_2[u]])
+                phi_underbar_u = np.array([self._preprocessor.phi_underbar_1[u], self._preprocessor.phi_underbar_2[u]])
+
+                gamma_vu = self._preprocessor.gamma_matrix[v, u]
+                sigma = self._projection_parameters.sigma
+
+                # Import dynamically if not at the top of the file
+                from utils import solve_adversarial_mcf
+
+                # Fast solve: extract_primal=False
+                val, _, _ = solve_adversarial_mcf(
+                    d_v=d_v, d_u=d_u, mu=mu, N=N, gamma_vu=gamma_vu, sigma=sigma,
+                    phi_bar_v=phi_bar_v, phi_underbar_v=phi_underbar_v,
+                    phi_bar_u=phi_bar_u, phi_underbar_u=phi_underbar_u,
+                    env=master_env, extract_primal=False
+                )
+
+                if val > tol:
+                    violations.append((val, v, u))
+
+            # --- PASS 2: Extract Primal for the worst violations and add constraints ---
+            violations.sort(key=lambda item: item[0], reverse=True)
+            l = min(self._optimization_parameters.n_most_violated_constraints, len(violations))
+            top_violations = violations[:l]
+            for val, v, u in top_violations:
+                d_v = np.array([d_1_val[v], d_2_val[v]])
+                d_u = np.array([d_1_val[u], d_2_val[u]])
+                phi_bar_v = np.array([self._preprocessor.phi_bar_1[v], self._preprocessor.phi_bar_2[v]])
+                phi_underbar_v = np.array([self._preprocessor.phi_underbar_1[v], self._preprocessor.phi_underbar_2[v]])
+                phi_bar_u = np.array([self._preprocessor.phi_bar_1[u], self._preprocessor.phi_bar_2[u]])
+                phi_underbar_u = np.array([self._preprocessor.phi_underbar_1[u], self._preprocessor.phi_underbar_2[u]])
+                gamma_vu = self._preprocessor.gamma_matrix[v, u]
+
+                # Re-solve WITH extraction turned on
+                _, phi_v_star, phi_u_star = solve_adversarial_mcf(
+                    d_v=d_v, d_u=d_u, mu=mu, N=N, gamma_vu=gamma_vu, sigma=sigma,
+                    phi_bar_v=phi_bar_v, phi_underbar_v=phi_underbar_v,
+                    phi_bar_u=phi_bar_u, phi_underbar_u=phi_underbar_u,
+                    env=master_env, extract_primal=True
+                )
+
+                # Construct the deterministic constraint
+                term_v_f1 = phi_v_star[0] * self._dose_tumor_voxels[0][v]
+                term_v_f2 = phi_v_star[1] * self._dose_tumor_voxels[1][v]
+                term_u_f1 = mu * phi_u_star[0] * self._dose_tumor_voxels[0][u]
+                term_u_f2 = mu * phi_u_star[1] * self._dose_tumor_voxels[1][u]
+
+                lhs = term_v_f1 + term_v_f2 - term_u_f1 - term_u_f2
+
+                self._model.addConstr(lhs <= 0, name=f"inter_frac_homogeneity_{v}_{u}")
+                number_of_constraints_added += 1
+
+        if number_of_constraints_added:
+            logger.model(f"Inter-fractional homogeneity completed. Added {number_of_constraints_added} rows.")
+        master_env.setParam('OutputFlag', 1)
+        return number_of_constraints_added
+
+    def row_generation_model_solver(self) -> tuple:
         """
         Solves the model using a row generation approach.
         Adds the most violated constraints iteratively until all are satisfied.
@@ -945,12 +903,14 @@ class Model:
         objective_value_per_iteration = []
         c1_constraints_added_per_iteration = []
         c2_constraints_added_per_iteration = []
+        inter_constraints_added_per_iteration = []  # NEW: Track inter-fractional constraints
         total_constraints_added = 0
         found_feasible_solution = False
 
         start_time = time.time()
 
         while iteration < max_iterations:
+            it_time=time.time()
             self._model.update()
             logger.model(f"--- Row Generation Iteration {iteration + 1} ---")
             if iteration == 0:
@@ -972,12 +932,22 @@ class Model:
             else:
                 logger.model(f"Solver status code: {self._model_status}. Aborting.")
                 break
-
+            logger.model(f"Gurobi solver Iteration {iteration+1} in {time.time()-it_time} seconds")
             # Evaluate and add violated constraints
+            c1_time = time.time()
             c1_constraints_added_per_iteration.append(self.evaluate_constraint_3c1())  # Internally updates count
+            logger.model(f"Checking for violations and adding constraints to constraint c1 in iteration {iteration+1} in {time.time()-c1_time} seconds")
+            c2_time = time.time()
             c2_constraints_added_per_iteration.append(self.evaluate_constraint_3c2())  # Internally updates count
+            logger.model(f"Checking for violations and adding constraints to constraint c2 in iteration {iteration+1} in {time.time()-c1_time} seconds")
+            # NEW: Evaluate inter-fractional homogeneity (the MCF dual)
+            inter_constraints_added_per_iteration.append(self.evaluate_inter_fraction_homogeneity())
+            logger.model(f"Checking for violations and adding constraints to constraint inter in iteration {iteration+1} in {time.time()-c1_time} seconds")
+            # UPDATED: Sum all three constraint types
+            added_this_iter = (c1_constraints_added_per_iteration[-1] +
+                               c2_constraints_added_per_iteration[-1] +
+                               inter_constraints_added_per_iteration[-1])
 
-            added_this_iter = c1_constraints_added_per_iteration[-1] + c2_constraints_added_per_iteration[-1]
             total_constraints_added += added_this_iter
 
             if self._model_status == GRB.OPTIMAL:
@@ -997,7 +967,7 @@ class Model:
                 found_feasible_solution = True
                 logger.model("No more violated constraints found. Terminating row generation.")
                 break
-
+            logger.model(f"Iteration {iteration + 1} solved in: {time.time()-it_time} seconds")
             iteration += 1
 
         # Final solve to finalize solution
@@ -1027,8 +997,10 @@ class Model:
 
         self._solver_time = time.time() - start_time
 
-        return found_feasible_solution, total_constraints_added, objective_value_per_iteration, c1_constraints_added_per_iteration, c2_constraints_added_per_iteration
-
+        # UPDATED: Return the new tracking list as well
+        return (found_feasible_solution, total_constraints_added, objective_value_per_iteration,
+                c1_constraints_added_per_iteration, c2_constraints_added_per_iteration,
+                inter_constraints_added_per_iteration)
     def get_solution(self) -> dict[str, np.ndarray] | None:
         """
         Returns the solution.

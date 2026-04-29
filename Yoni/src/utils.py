@@ -3,6 +3,8 @@ import psutil
 import threading
 import time
 import json
+import gurobipy as gp
+from gurobipy import GRB
 from dataclasses import asdict
 from typing import Any
 from scipy.io import loadmat
@@ -14,6 +16,77 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+
+def solve_adversarial_mcf(d_v: np.ndarray, d_u: np.ndarray, mu: float, N: int,
+                          gamma_vu: float, sigma: float,
+                          phi_bar_v: np.ndarray, phi_underbar_v: np.ndarray,
+                          phi_bar_u: np.ndarray, phi_underbar_u: np.ndarray,
+                          env: gp.Env = None, extract_primal: bool = False):
+    """
+    Solves the Minimum Cost Flow (MCF) dual problem for the inter-fractional
+    homogeneity constraint.
+    """
+    m = gp.Model("MCF_Adversarial", env=env)
+    m.Params.LogToConsole = 0
+    m.Params.NetworkAlg = 1  # Use Network Simplex for maximum speed
+    m.setParam('OutputFlag', 0)
+    dummy = 2 * N
+    supplies = np.zeros(2 * N + 1)
+    supplies[0:N] = d_v
+    supplies[N:2 * N] = -mu * d_u
+    supplies[dummy] = -np.sum(supplies[0:2 * N])
+
+    flow_balance = {i: gp.LinExpr() for i in range(2 * N + 1)}
+
+    def add_edge(i, j, cost):
+        z = m.addVar(lb=0.0, obj=cost, vtype=GRB.CONTINUOUS)
+        flow_balance[i] += z
+        flow_balance[j] -= z
+
+    for f in range(N):
+        idx_v = f
+        idx_u = N + f
+
+        # Spatial bounds
+        add_edge(idx_v, idx_u, gamma_vu)
+        add_edge(idx_u, idx_v, gamma_vu)
+
+        # Absolute bounds (dummy node connections)
+        # Edge v -> D enforces upper bound: pi_v - pi_D <= phi_bar
+        add_edge(idx_v, dummy, phi_bar_v[f])
+        add_edge(idx_u, dummy, phi_bar_u[f])
+        # Edge D -> v enforces lower bound: pi_D - pi_v <= -phi_underbar
+        add_edge(dummy, idx_v, -phi_underbar_v[f])
+        add_edge(dummy, idx_u, -phi_underbar_u[f])
+
+        # Temporal bounds
+        if f < N - 1:
+            add_edge(idx_v, idx_v + 1, sigma)
+            add_edge(idx_v + 1, idx_v, sigma)
+            add_edge(idx_u, idx_u + 1, sigma)
+            add_edge(idx_u + 1, idx_u, sigma)
+
+    constrs = []
+    for i in range(2 * N + 1):
+        c = m.addConstr(flow_balance[i] == supplies[i])
+        constrs.append(c)
+
+    m.optimize()
+
+    if m.Status == GRB.OPTIMAL:
+        violation_value = m.ObjVal
+
+        # Pass 1: Stop here to save memory if we just need the violation value
+        if not extract_primal:
+            return violation_value, None, None
+
+        # Pass 2: Extract primal phi values from shadow prices
+        phi_star = np.array([c.Pi for c in constrs])
+        phi_star_shifted = phi_star - phi_star[dummy]  # Normalize against dummy node
+
+        return violation_value, phi_star_shifted[0:N], phi_star_shifted[N:2 * N]
+    else:
+        return 0.0, None, None
 
 def load_liver_data_mat(filepath: str) -> tuple[csc_matrix, np.ndarray, csc_matrix, np.ndarray, np.ndarray, np.ndarray]:
     logger.preprocess("Loading liver data from %s", filepath)
@@ -239,9 +312,9 @@ def compute_constraint_3c_2_coefficient_matrix(phi_bar_1, phi_underbar_1,
             gamma_batch = gamma[i:end, :]
             under_batch = under[i:end]
 
-            # Formula: max(under + gamma, bar)
+            # Formula: min(under + gamma, bar)
             sum_val = under_batch[:, None] + gamma_batch
-            batch_result = np.maximum(sum_val, bar[None, :])
+            batch_result = np.minimum(sum_val, bar[None, :])
 
             # Convert to sparse AND downcast to float32
             sparse_chunks.append(csc_matrix(batch_result, dtype=np.float32))
@@ -326,3 +399,4 @@ class MemoryMonitor:
     def stop(self):
         self._stop_event.set()
         self._thread.join()
+

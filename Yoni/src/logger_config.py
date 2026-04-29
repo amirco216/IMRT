@@ -1,5 +1,4 @@
 import logging
-
 def configure_logging():
     # Define custom TEST level
     TEST_LEVEL = 25
@@ -62,3 +61,27 @@ def configure_logging():
         level=logging.INFO,
         handlers=[handler]
     )
+
+
+def add_file_logger(folder_path: str):
+    """
+    Adds a file handler to save all console logs to a text file in the results folder.
+    """
+    import os
+    import logging
+
+    # Ensure the directory exists
+    os.makedirs(folder_path, exist_ok=True)
+
+    # Define the log file path
+    log_file_path = os.path.join(folder_path, "run_process.log")
+
+    # Create a standard text formatter
+    file_formatter = logging.Formatter("[%(levelname)s] %(message)s")
+
+    # Create the file handler
+    file_handler = logging.FileHandler(log_file_path, mode='w')
+    file_handler.setFormatter(file_formatter)
+
+    # Attach it to the root logger
+    logging.getLogger().addHandler(file_handler)

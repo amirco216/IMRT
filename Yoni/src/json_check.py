@@ -1,5 +1,6 @@
+from operator import truediv
+
 import numpy as np
-import json
 from config import OptimizationParameters
 from utils import load_saved_solution
 from preprocessor import Preprocessor
@@ -18,7 +19,6 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
     """
     # 1. Load the solution
     sol = load_saved_solution(solution_filepath)
-
     # Extract decision variables
     x = np.array(sol["beamlet_intensities"])
     d_underbar_F = sol["d_underbar_F"]
@@ -54,7 +54,6 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
     # 4. Calculate Physical Doses independently (d = D * x)
     calc_d_1 = D.dot(x[0])
     calc_d_2 = D.dot(x[1])
-
     calc_T_1, calc_T_2 = calc_d_1[:T], calc_d_2[:T]
     calc_H1_1, calc_H1_2 = calc_d_1[T:H1_end], calc_d_2[T:H1_end]
     calc_H2_1, calc_H2_2 = calc_d_1[H1_end:H2_end], calc_d_2[H1_end:H2_end]
@@ -74,7 +73,6 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
     # Assuming the H3 key follows the same naming convention
     json_H3_1 = np.array(sol.get("organ3_voxels_bio-adjusted_dosages_fraction_1", calc_H3_1))
     json_H3_2 = np.array(sol.get("organ3_voxels_bio-adjusted_dosages_fraction_2", calc_H3_2))
-
     # --- 6. COMPARE Calculated vs JSON ---
     def compare_doses(calc, js, name, frac):
         diff = np.abs(calc - js)
@@ -111,7 +109,6 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
     if count_3b1 > 0:
         violations["3b_Frac1"] = {"count": count_3b1, "total": c3b_1.size,
                                   "msg": f"d_underbar_F exceeds bio-adjusted dose in Frac 1 (Max dev: {c3b_1.max():.7f})"}
-
     c3b_2 = d_underbar_F - (preprocessor.phi_underbar_2 * d_T_2)
     count_3b2 = int(np.sum(c3b_2 > tol))
     if count_3b2 > 0:
@@ -201,7 +198,7 @@ if __name__ == "__main__":
 
     configure_logging()
 
-    solution_path = "results/mu_F_1.3_H3/PRIMAL_DUAL_SIMPLEX_5/solution.json"
+    solution_path = "results_pre_intern/mu_F_1.1_H3/PRIMAL_DUAL_SIMPLEX_5/solution.json"
     feasible, discrepancies, issues = verify_solution_with_json_doses(solution_path)
 
     # 1. Print Discrepancies (JSON vs Calculated)
