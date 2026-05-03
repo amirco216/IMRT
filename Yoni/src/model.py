@@ -1,14 +1,15 @@
 from preprocessor import Preprocessor
 from config import OptimizationParameters, ProjectionParameters
 import time
-
 import gurobipy as gp
 from gurobipy import GRB
 import numpy as np
 from scipy.sparse import csc_matrix, hstack, eye, diags
 import os
 import logging
-
+from utils import check_inter_homogeneity_worker, solve_adversarial_mcf
+from joblib import Parallel, delayed
+from tqdm import tqdm
 logger = logging.getLogger(__name__)
 
 
@@ -43,17 +44,17 @@ class Model:
         self._model = gp.Model(env=self._env)
         self._folder_name = f"{self._optimization_parameters.solution_method.name}_{self._optimization_parameters.n_most_violated_constraints}"
         if debug:
-            os.makedirs(f"results/mu_F_{self._optimization_parameters.mu_F}_H3_debug/{self._folder_name}",
+            os.makedirs(f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3_debug/{self._folder_name}",
                         exist_ok=True)
         else:
-            os.makedirs(f"results/mu_F_{self._optimization_parameters.mu_F}_H3/{self._folder_name}", exist_ok=True)
+            os.makedirs(f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3/{self._folder_name}", exist_ok=True)
         # Write Gurobi logs to file (but NOT to console)
         if debug:
             self._model.setParam(GRB.Param.LogFile,
-                                 f"results/mu_F_{self._optimization_parameters.mu_F}_H3_debug/{self._folder_name}/gurobi.log")
+                                 f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3_debug/{self._folder_name}/gurobi.log")
         else:
             self._model.setParam(GRB.Param.LogFile,
-                                 f"results/mu_F_{self._optimization_parameters.mu_F}_H3/{self._folder_name}/gurobi.log")
+                                 f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3/{self._folder_name}/gurobi.log")
         self._model.setParam(GRB.Param.DualReductions, 0)
         self._model.setParam(GRB.Param.Method, self._optimization_parameters.solution_method.value)
 
@@ -281,7 +282,8 @@ class Model:
 
         if self._debug:
             for v in range(self._debug_n):
-                logger.model(f"Constraint 3c1 progress: {v}/{self._debug_n} voxels processed")
+                if v%100 ==0:
+                    logger.model(f"Constraint 3c1 progress: {v}/{self._debug_n} voxels processed")
                 indices = np.concatenate((np.array([v]), self._indices))
                 # ======== Fraction 1 =========
                 A1 = self._preprocessor.phi_bar_1[v] * csc_matrix(np.ones((self._debug_n, 1)))
@@ -630,7 +632,7 @@ class Model:
         for v in iterable_range:
             if not self._debug and v % 100 == 0:
                 logger.model(f"Constraint 3c1 progress: {v}/{self._T} voxels processed")
-            elif self._debug:
+            elif self._debug and v % 100 == 0:
                 logger.model(f"Constraint 3c1 progress: {v}/{self._debug_n} voxels processed")
 
             v1_old, v2_old = self._voxels_already_considered_c1[f"{v}"]
@@ -723,7 +725,7 @@ class Model:
         for v in iterable_range:
             if not self._debug and v % 100 == 0:
                 logger.model(f"Constraint 3c2 progress: {v}/{self._T} voxels processed")
-            elif self._debug:
+            elif self._debug and v % 100 == 0:
                 logger.model(f"Constraint 3c2 progress: {v}/{self._debug_n} voxels processed")
 
             v1_old, v2_old = self._voxels_already_considered_c2[f"{v}"]
@@ -800,94 +802,95 @@ class Model:
     def evaluate_inter_fraction_homogeneity(self) -> int:
         """
         Evaluates the inter-fractional homogeneity constraint across all pairs of tumor voxels.
-        Adds the most violated constraints using a two-pass memory-efficient approach.
+        Adds the most violated constraints (up to 10 per voxel) using a parallelized approach.
         """
+
+        # Initialize the counter to fix the UnboundLocalError
         number_of_constraints_added = 0
+
+        # Extract optimization parameters
         tol = self._optimization_parameters.eps
         mu = self._optimization_parameters.mu
-        N = 2  # Hardcoded for 2 fractions, change if dynamic
+        max_per_voxel = self._optimization_parameters.n_most_violated_constraints
+        N = 2  # Hardcoded for 2 fractions; update if your model is dynamic
+
         master_env = self._env
         master_env.setParam('OutputFlag', 0)
+
+        # Determine the set of voxels to iterate over
         if self._debug:
-            logger.model(f"Building inter-fractional homogeneity for {self._debug_n} voxels...")
+            logger.model(f"Evaluating inter-fractional homogeneity for {self._debug_n} debug voxels...")
             iterable_range = range(self._debug_n)
         else:
-            logger.model(f"Building inter-fractional homogeneity for {self._T} voxels...")
+            logger.model(f"Evaluating inter-fractional homogeneity for {self._T} voxels...")
             iterable_range = range(self._T)
 
-        d_1_val = self._dose_tumor_voxels[0].X
-        d_2_val = self._dose_tumor_voxels[1].X
+        iterable_list = list(iterable_range)
 
-        # --- PASS 1: Identify violations without extracting primal variables ---
-        violations = []
-        voxels = max(iterable_range)+1
-        for v in iterable_range:
-            if v%100 == 0:
-                logger.model(f"Inter-fractional progress: {v}/{voxels} reference voxels processed")
+        # 1. Extract Gurobi solution values into pure NumPy arrays
+        # This is critical for parallel safety and avoids Gurobi pickling errors
+        d_1_val = np.array(self._dose_tumor_voxels[0].X, dtype=float)
+        d_2_val = np.array(self._dose_tumor_voxels[1].X, dtype=float)
 
+        phi_bar_1 = self._preprocessor.phi_bar_1
+        phi_bar_2 = self._preprocessor.phi_bar_2
+        phi_underbar_1 = self._preprocessor.phi_underbar_1
+        phi_underbar_2 = self._preprocessor.phi_underbar_2
+        gamma_matrix = self._preprocessor.gamma_matrix
+        sigma = self._projection_parameters.sigma
+
+        # Determine core count (defaulting to 10 if OMP_NUM_THREADS is not set)
+        num_cores = int(os.environ.get("OMP_NUM_THREADS", 8))
+
+        # --- PASS 1: PARALLEL VIOLATION DETECTION (Distributed Filtering) ---
+        # Each worker returns up to 10 violations for its specific voxel 'v'
+        parallel_results = Parallel(n_jobs=num_cores, backend="loky")(
+            delayed(check_inter_homogeneity_worker)(
+                v, iterable_list, d_1_val, d_2_val,
+                phi_bar_1, phi_bar_2, phi_underbar_1, phi_underbar_2,
+                gamma_matrix, sigma, mu, N, tol,
+                max_per_voxel  # This ensures the 10-per-voxel limit
+            ) for v in tqdm(iterable_list, desc="Checking MCF Violations")
+        )
+
+        # Flatten the list of lists. This now contains the top violations for EVERY voxel.
+        top_violations = [violation for v_list in parallel_results for violation in v_list]
+
+        # --- PASS 2: SEQUENTIAL CONSTRAINT ADDITION ---
+        # We re-solve the MCF subproblems ONLY for the violations we are actually adding
+        # to extract the dual variables (phi_star) needed to build the linear cut.
+        for val, v, u in top_violations:
             d_v = np.array([d_1_val[v], d_2_val[v]])
-            phi_bar_v = np.array([self._preprocessor.phi_bar_1[v], self._preprocessor.phi_bar_2[v]])
-            phi_underbar_v = np.array([self._preprocessor.phi_underbar_1[v], self._preprocessor.phi_underbar_2[v]])
+            d_u = np.array([d_1_val[u], d_2_val[u]])
+            phi_bar_v_arr = np.array([phi_bar_1[v], phi_bar_2[v]])
+            phi_underbar_v_arr = np.array([phi_underbar_1[v], phi_underbar_2[v]])
+            phi_bar_u_arr = np.array([phi_bar_1[u], phi_bar_2[u]])
+            phi_underbar_u_arr = np.array([phi_underbar_1[u], phi_underbar_2[u]])
+            gamma_vu = gamma_matrix[v, u]
 
-            for u in iterable_range:
-                if v == u:
-                    continue
+            # Re-solve WITH extraction turned on using the master Gurobi environment
+            _, phi_v_star, phi_u_star = solve_adversarial_mcf(
+                d_v=d_v, d_u=d_u, mu=mu, N=N, gamma_vu=gamma_vu, sigma=sigma,
+                phi_bar_v=phi_bar_v_arr, phi_underbar_v=phi_underbar_v_arr,
+                phi_bar_u=phi_bar_u_arr, phi_underbar_u=phi_underbar_u_arr,
+                env=master_env, extract_primal=True
+            )
 
-                d_u = np.array([d_1_val[u], d_2_val[u]])
-                phi_bar_u = np.array([self._preprocessor.phi_bar_1[u], self._preprocessor.phi_bar_2[u]])
-                phi_underbar_u = np.array([self._preprocessor.phi_underbar_1[u], self._preprocessor.phi_underbar_2[u]])
+            # Construct the robust cut: sum(phi_v * d_v) - mu * sum(phi_u * d_u) <= 0
+            term_v_f1 = phi_v_star[0] * self._dose_tumor_voxels[0][v]
+            term_v_f2 = phi_v_star[1] * self._dose_tumor_voxels[1][v]
+            term_u_f1 = mu * phi_u_star[0] * self._dose_tumor_voxels[0][u]
+            term_u_f2 = mu * phi_u_star[1] * self._dose_tumor_voxels[1][u]
 
-                gamma_vu = self._preprocessor.gamma_matrix[v, u]
-                sigma = self._projection_parameters.sigma
+            lhs = term_v_f1 + term_v_f2 - term_u_f1 - term_u_f2
 
-                # Import dynamically if not at the top of the file
-                from utils import solve_adversarial_mcf
-
-                # Fast solve: extract_primal=False
-                val, _, _ = solve_adversarial_mcf(
-                    d_v=d_v, d_u=d_u, mu=mu, N=N, gamma_vu=gamma_vu, sigma=sigma,
-                    phi_bar_v=phi_bar_v, phi_underbar_v=phi_underbar_v,
-                    phi_bar_u=phi_bar_u, phi_underbar_u=phi_underbar_u,
-                    env=master_env, extract_primal=False
-                )
-
-                if val > tol:
-                    violations.append((val, v, u))
-
-            # --- PASS 2: Extract Primal for the worst violations and add constraints ---
-            violations.sort(key=lambda item: item[0], reverse=True)
-            l = min(self._optimization_parameters.n_most_violated_constraints, len(violations))
-            top_violations = violations[:l]
-            for val, v, u in top_violations:
-                d_v = np.array([d_1_val[v], d_2_val[v]])
-                d_u = np.array([d_1_val[u], d_2_val[u]])
-                phi_bar_v = np.array([self._preprocessor.phi_bar_1[v], self._preprocessor.phi_bar_2[v]])
-                phi_underbar_v = np.array([self._preprocessor.phi_underbar_1[v], self._preprocessor.phi_underbar_2[v]])
-                phi_bar_u = np.array([self._preprocessor.phi_bar_1[u], self._preprocessor.phi_bar_2[u]])
-                phi_underbar_u = np.array([self._preprocessor.phi_underbar_1[u], self._preprocessor.phi_underbar_2[u]])
-                gamma_vu = self._preprocessor.gamma_matrix[v, u]
-
-                # Re-solve WITH extraction turned on
-                _, phi_v_star, phi_u_star = solve_adversarial_mcf(
-                    d_v=d_v, d_u=d_u, mu=mu, N=N, gamma_vu=gamma_vu, sigma=sigma,
-                    phi_bar_v=phi_bar_v, phi_underbar_v=phi_underbar_v,
-                    phi_bar_u=phi_bar_u, phi_underbar_u=phi_underbar_u,
-                    env=master_env, extract_primal=True
-                )
-
-                # Construct the deterministic constraint
-                term_v_f1 = phi_v_star[0] * self._dose_tumor_voxels[0][v]
-                term_v_f2 = phi_v_star[1] * self._dose_tumor_voxels[1][v]
-                term_u_f1 = mu * phi_u_star[0] * self._dose_tumor_voxels[0][u]
-                term_u_f2 = mu * phi_u_star[1] * self._dose_tumor_voxels[1][u]
-
-                lhs = term_v_f1 + term_v_f2 - term_u_f1 - term_u_f2
-
-                self._model.addConstr(lhs <= 0, name=f"inter_frac_homogeneity_{v}_{u}")
-                number_of_constraints_added += 1
+            # Add the cut to the master problem
+            self._model.addConstr(lhs <= 0, name=f"inter_frac_homogeneity_{v}_{u}")
+            number_of_constraints_added += 1
 
         if number_of_constraints_added:
-            logger.model(f"Inter-fractional homogeneity completed. Added {number_of_constraints_added} rows.")
+            logger.model(f"Inter-fractional homogeneity update complete. Added {number_of_constraints_added} rows.")
+
         master_env.setParam('OutputFlag', 1)
         return number_of_constraints_added
 
@@ -979,19 +982,19 @@ class Model:
             logger.model("Row generation: Optimal solution found.")
             if self._debug:
                 self._model.write(
-                    f"results/mu_F_{self._optimization_parameters.mu_F}_H3_debug/{self._folder_name}/debug_rowgen_model.sol")
+                    f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3_debug/{self._folder_name}/debug_rowgen_model.sol")
             else:
                 self._model.write(
-                    f"results/mu_F_{self._optimization_parameters.mu_F}_H3/{self._folder_name}/rowgen_model.sol")
+                    f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3/{self._folder_name}/rowgen_model.sol")
         elif self._model_status == GRB.INFEASIBLE:
             logger.model("Row generation model is infeasible. Computing IIS...")
             self._model.computeIIS()
             if self._debug:
                 self._model.write(
-                    f"results/mu_F_{self._optimization_parameters.mu_F}_H3_debug/{self._folder_name}/debug_rowgen_model.ilp")
+                    f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3_debug/{self._folder_name}/debug_rowgen_model.ilp")
             else:
                 self._model.write(
-                    f"results/mu_F_{self._optimization_parameters.mu_F}_H3/{self._folder_name}/rowgen_model.ilp")
+                    f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3/{self._folder_name}/rowgen_model.ilp")
         else:
             logger.model(f"Solver ended with status code: {self._model_status}")
 

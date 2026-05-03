@@ -198,7 +198,7 @@ if __name__ == "__main__":
 
     configure_logging()
 
-    solution_path = "results_pre_intern/mu_F_1.1_H3/PRIMAL_DUAL_SIMPLEX_5/solution.json"
+    solution_path = "results/mu_F_1.275_mu_1.25_H3/PRIMAL_DUAL_SIMPLEX_10/solution.json"
     feasible, discrepancies, issues = verify_solution_with_json_doses(solution_path)
 
     # 1. Print Discrepancies (JSON vs Calculated)

@@ -88,6 +88,52 @@ def solve_adversarial_mcf(d_v: np.ndarray, d_u: np.ndarray, mu: float, N: int,
     else:
         return 0.0, None, None
 
+
+def check_inter_homogeneity_worker(v, iterable_list, d_1_val, d_2_val,
+                                   phi_bar_1, phi_bar_2, phi_underbar_1, phi_underbar_2,
+                                   gamma_matrix, sigma, mu, N, tol,
+                                   max_constraints_per_voxel):  # <--- NEW PARAMETER
+    """
+    Evaluates violations for voxel 'v' against all 'u' in parallel.
+    Returns only the top N worst violations for this specific voxel.
+    """
+    import numpy as np
+    import gurobipy as gp
+    from utils import solve_adversarial_mcf  # Ensure local access
+
+    violations_v = []
+    d_v = np.array([d_1_val[v], d_2_val[v]])
+    phi_bar_v = np.array([phi_bar_1[v], phi_bar_2[v]])
+    phi_underbar_v = np.array([phi_underbar_1[v], phi_underbar_2[v]])
+
+    with gp.Env(empty=True) as local_env:
+        local_env.setParam('OutputFlag', 0)
+        local_env.start()
+
+        for u in iterable_list:
+            if v == u: continue
+
+            d_u = np.array([d_1_val[u], d_2_val[u]])
+            phi_bar_u = np.array([phi_bar_1[u], phi_bar_2[u]])
+            phi_underbar_u = np.array([phi_underbar_1[u], phi_underbar_2[u]])
+            gamma_vu = gamma_matrix[v, u]
+
+            val, _, _ = solve_adversarial_mcf(
+                d_v=d_v, d_u=d_u, mu=mu, N=N, gamma_vu=gamma_vu, sigma=sigma,
+                phi_bar_v=phi_bar_v, phi_underbar_v=phi_underbar_v,
+                phi_bar_u=phi_bar_u, phi_underbar_u=phi_underbar_u,
+                env=local_env, extract_primal=False
+            )
+
+            if val > tol:
+                violations_v.append((val, v, u))
+
+    # --- LOCAL FILTERING ---
+    # Sort violations for THIS voxel by magnitude and keep only the top N
+    violations_v.sort(key=lambda item: item[0], reverse=True)
+    return violations_v[:max_constraints_per_voxel]
+
+
 def load_liver_data_mat(filepath: str) -> tuple[csc_matrix, np.ndarray, csc_matrix, np.ndarray, np.ndarray, np.ndarray]:
     logger.preprocess("Loading liver data from %s", filepath)
     mat_data = loadmat(filepath, squeeze_me=True)  # squeeze to remove singleton dimensions
@@ -349,9 +395,9 @@ def save_run_results(
     folder_name = f"{opt_params.solution_method.name}_{opt_params.n_most_violated_constraints}"
     is_debug = opt_params.debug
     if is_debug:
-        folder_path = os.path.join("results", f"mu_F_{opt_params.mu_F}_H3_debug", folder_name)
+        folder_path = os.path.join("results", f"mu_F_{opt_params.mu_F}_mu_{opt_params.mu}_H3_debug", folder_name)
     else:
-        folder_path = os.path.join("results", f"mu_F_{opt_params.mu_F}_H3", folder_name)
+        folder_path = os.path.join("results", f"mu_F_{opt_params.mu_F}_mu_{opt_params.mu}_H3", folder_name)
 
     os.makedirs(folder_path, exist_ok=True)
 

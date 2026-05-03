@@ -23,17 +23,17 @@ class ProjectionParameters:
 @dataclass
 class OptimizationParameters:
     eps: float = 1e-6
-    debug: bool = True
+    debug: bool = False
     debug_n: int = 200
     solution_method: SolutionMethod = SolutionMethod.PRIMAL_DUAL_SIMPLEX # Run with [Primal-simplex, Primal-dual-simplex, Barrier] barrier if it takes too long
     row_generation: bool = True
-    n_most_violated_constraints: int = 10 # Run with [5, 10] priority 2
+    n_most_violated_constraints: int = 100 # Run with [5, 10] priority 2
     max_constraint_addition: int = np.inf #or 2000 priority 1
     max_row_generation_iterations: int = 50
     N: int = 2
     lam: float = 0.5
-    mu_F: float = 1.6 # 1.1, 1.15, 1.2,... priority 3
-    mu: float = mu_F -0.2
+    mu_F: float = 1.275 # 1.1, 1.15, 1.2,... priority 3
+    mu: float = 1.25
     d_bar_organ_1: float = 60
     d_bar_F_organ_1: float = d_bar_organ_1/N * 1.1
     d_bar_organ_2: float = 50

@@ -18,9 +18,9 @@ if __name__ == "__main__":
     # 2. Determine the folder path (matching the logic in your model.py and utils.py)
     folder_name = f"{optimization_params.solution_method.name}_{optimization_params.n_most_violated_constraints}"
     if optimization_params.debug:
-        folder_path = f"results/mu_F_{optimization_params.mu_F}_H3_debug/{folder_name}"
+        folder_path = f"results/mu_F_{optimization_params.mu_F}_mu_{optimization_params.mu}_H3_debug/{folder_name}"
     else:
-        folder_path = f"results/mu_F_{optimization_params.mu_F}_H3/{folder_name}"
+        folder_path = f"results/mu_F_{optimization_params.mu_F}_mu_{optimization_params.mu}_H3/{folder_name}"
 
     # 3. Trigger the file logger to start saving to this folder
     add_file_logger(folder_path)
