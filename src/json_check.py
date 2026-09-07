@@ -1,8 +1,13 @@
+import os
+import re
+import json
+import numpy as np
+from joblib import Parallel, delayed
+from tqdm import tqdm
 from operator import truediv
 
-import numpy as np
-from config import OptimizationParameters
-from utils import load_saved_solution
+from config import OptimizationParameters, ProjectionParameters
+from utils import load_saved_solution, check_inter_homogeneity_worker
 from preprocessor import Preprocessor
 from logger_config import configure_logging
 import logging
@@ -26,11 +31,32 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
 
     # 2. Instantiate parameters and preprocessor
     opt_params = OptimizationParameters()
+    proj_params = ProjectionParameters()
     preprocessor = Preprocessor(mat_filepath)
 
     D = preprocessor._D
-    mu_F = opt_params.mu_F
     tol = 1e-6
+
+    # --- DYNAMIC PARAMETER PARSING ---
+    # Parse mu_F and mu from the directory path (e.g., mu_F_1.25_mu_1.225_H3)
+    mu_F = opt_params.mu_F
+    mu = opt_params.mu
+    sigma = proj_params.sigma
+
+    match = re.search(r'mu_F_([\d\.]+)_mu_([\d\.]+)', solution_filepath)
+    if match:
+        mu_F = float(match.group(1))
+        mu = float(match.group(2))
+        logger.info(f"Parsed parameters from path: mu_F = {mu_F}, mu = {mu}")
+    else:
+        logger.warning(f"Could not parse mu_F and mu from path, using config defaults: mu_F = {mu_F}, mu = {mu}")
+
+    # Try to load sigma from run_info if available
+    run_info_path = os.path.join(os.path.dirname(solution_filepath), "run_info.json")
+    if os.path.exists(run_info_path):
+        with open(run_info_path, 'r') as f:
+            run_info = json.load(f)
+            sigma = run_info.get("projection_parameters", {}).get("sigma", sigma)
 
     # 3. Define voxel boundaries
     T = preprocessor._tumor_voxels.shape[0]
@@ -73,6 +99,7 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
     # Assuming the H3 key follows the same naming convention
     json_H3_1 = np.array(sol.get("organ3_voxels_bio-adjusted_dosages_fraction_1", calc_H3_1))
     json_H3_2 = np.array(sol.get("organ3_voxels_bio-adjusted_dosages_fraction_2", calc_H3_2))
+
     # --- 6. COMPARE Calculated vs JSON ---
     def compare_doses(calc, js, name, frac):
         diff = np.abs(calc - js)
@@ -159,7 +186,7 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
             violations["3f_Organ3"] = {"count": count_3f_3, "total": d_H3_1.size,
                                        "msg": "Total limit exceeded Organ 3."}
 
-    # Constraint 3c1
+    # Constraint 3c1 (Intra-fractional 1)
     lhs_3c1_1 = np.asarray(
         (preprocessor.phi_bar_1 * d_T_1).reshape(1, T) - mu_F * preprocessor.M_3c1_1.multiply(d_T_1.reshape(T, 1)))
     count_3c1_1 = int(np.sum(lhs_3c1_1 > tol))
@@ -174,7 +201,7 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
         violations["3c1_Frac2"] = {"count": count_3c1_2, "total": lhs_3c1_2.size,
                                    "msg": f"Constraint 3c1 violated Frac 2. Max dev: {lhs_3c1_2.max():.7f}"}
 
-    # Constraint 3c2
+    # Constraint 3c2 (Intra-fractional 2)
     term2_3c2_1 = mu_F * (preprocessor.phi_bar_1 * d_T_1).reshape(T, 1)
     lhs_3c2_1 = np.asarray(preprocessor.M_3c2_1.multiply(d_T_1.reshape(1, T)) - term2_3c2_1)
     count_3c2_1 = int(np.sum(lhs_3c2_1 > tol))
@@ -189,6 +216,34 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
         violations["3c2_Frac2"] = {"count": count_3c2_2, "total": lhs_3c2_2.size,
                                    "msg": f"Constraint 3c2 violated Frac 2. Max dev: {lhs_3c2_2.max():.7f}"}
 
+    # --- 8. NEW: Inter-fractional Homogeneity Evaluation (MCF dual) ---
+    print(f"\nEvaluating Inter-fractional Homogeneity constraints (MCF) for mu = {mu}...")
+    num_cores = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 8))
+    iterable_list = list(range(T))
+
+    # We ask for all T constraints per voxel to get the total number of pair violations
+    parallel_results = Parallel(n_jobs=num_cores, backend="loky")(
+        delayed(check_inter_homogeneity_worker)(
+            v, iterable_list, d_T_1, d_T_2,
+            preprocessor.phi_bar_1, preprocessor.phi_bar_2,
+            preprocessor.phi_underbar_1, preprocessor.phi_underbar_2,
+            preprocessor.gamma_matrix, sigma, mu, N=2, tol=tol,v_old = None,
+            max_constraints_per_voxel=T
+        ) for v in tqdm(iterable_list)
+    )
+
+    # Flatten the list of lists. Format is: [(violation_value, v, u), ...]
+    all_inter_violations = [item for sublist in parallel_results for item in sublist]
+    count_inter = len(all_inter_violations)
+
+    if count_inter > 0:
+        max_inter_dev = max(item[0] for item in all_inter_violations)
+        violations["Inter-Homogeneity"] = {
+            "count": count_inter,
+            "total": T * (T - 1),  # Total possible directed pairs
+            "msg": f"Inter-fractional limit violated. Max dev: {max_inter_dev:.7f}"
+        }
+
     is_feasible = len(violations) == 0
     return is_feasible, discrepancies, violations
 
@@ -198,37 +253,43 @@ if __name__ == "__main__":
 
     configure_logging()
 
-    solution_path = "results/mu_F_1.275_mu_1.25_H3/PRIMAL_DUAL_SIMPLEX_10/solution.json"
-    feasible, discrepancies, issues = verify_solution_with_json_doses(solution_path)
+    # Using the exact directory naming structure you provided
+    solution_path = "/data/home/amir.cohen/Summer_Project/results_note/mu_F_1.25_mu_1.225_H3/PRIMAL_DUAL_SIMPLEX_10/solution.json"
 
-    # 1. Print Discrepancies (JSON vs Calculated)
-    if not discrepancies:
-        print("\n[✓] D*x matches the JSON dose variables perfectly!")
+    # Check if the path exists to prevent FileNotFoundError, fallback if testing locally
+    if not os.path.exists(solution_path):
+        print(f"Path {solution_path} not found. Ensure you are running this from the correct location.")
     else:
-        print("\n[!] WARNING: Calculated D*x differs from the variables saved in JSON.")
-        print("Continuing constraint checks using the explicit JSON values...\n")
-        print(f"{'Group':<12} | {'Mismatched Voxels':<20} | {'Max Absolute Difference'}")
-        print("-" * 65)
-        for name, info in discrepancies.items():
-            print(f"{name:<12} | {info['count']}/{info['total']:<20} | {info['max_diff']:.7f}")
+        feasible, discrepancies, issues = verify_solution_with_json_doses(solution_path)
 
-    # 2. Print Constraint Violations
-    print("\n=======================================================")
-    if feasible:
-        print("Solution is STRICTLY FEASIBLE using the JSON values (Tolerance: 10^-6)")
-    else:
-        print("=== CONSTRAINT VIOLATIONS FOUND (Using JSON Doses) ===")
-        total_violations = 0
-        total_constraints_checked = 0
+        # 1. Print Discrepancies (JSON vs Calculated)
+        if not discrepancies:
+            print("\n[✓] D*x matches the JSON dose variables perfectly!")
+        else:
+            print("\n[!] WARNING: Calculated D*x differs from the variables saved in JSON.")
+            print("Continuing constraint checks using the explicit JSON values...\n")
+            print(f"{'Group':<12} | {'Mismatched Voxels':<20} | {'Max Absolute Difference'}")
+            print("-" * 65)
+            for name, info in discrepancies.items():
+                print(f"{name:<12} | {info['count']}/{info['total']:<20} | {info['max_diff']:.7f}")
 
-        for name, info in issues.items():
-            count = info['count']
-            total = info['total']
-            percentage = (count / total) * 100
-            print(f"[{name}]: {count}/{total} constraints ({percentage:.2f}%) | {info['msg']}")
-            total_violations += count
-            total_constraints_checked += total
+        # 2. Print Constraint Violations
+        print("\n=======================================================")
+        if feasible:
+            print("Solution is STRICTLY FEASIBLE using the JSON values (Tolerance: 10^-6)")
+        else:
+            print("=== CONSTRAINT VIOLATIONS FOUND (Using JSON Doses) ===")
+            total_violations = 0
+            total_constraints_checked = 0
 
-        overall_percentage = (
+            for name, info in issues.items():
+                count = info['count']
+                total = info['total']
+                percentage = (count / total) * 100
+                print(f"[{name}]: {count}/{total} constraints ({percentage:.2f}%) | {info['msg']}")
+                total_violations += count
+                total_constraints_checked += total
+
+            overall_percentage = (
                                          total_violations / total_constraints_checked) * 100 if total_constraints_checked > 0 else 0
-        print(f"\nTotal Violated: {total_violations}/{total_constraints_checked} ({overall_percentage:.2f}%)")
+            print(f"\nTotal Violated: {total_violations}/{total_constraints_checked} ({overall_percentage:.2f}%)")

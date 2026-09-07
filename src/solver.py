@@ -16,7 +16,7 @@ if __name__ == "__main__":
     preprocessor.print_min_max_projections()
     preprocessor.print_sample_projections()
     # 2. Determine the folder path (matching the logic in your model.py and utils.py)
-    folder_name = f"{optimization_params.solution_method.name}_{optimization_params.n_most_violated_constraints}"
+    folder_name = f"{optimization_params.solution_method.name}_{optimization_params.n_most_violated_constraints}_{optimization_params.homogeneity_solver.name}"
     if optimization_params.debug:
         folder_path = f"results/mu_F_{optimization_params.mu_F}_mu_{optimization_params.mu}_H3_debug/{folder_name}"
     else:
@@ -42,7 +42,7 @@ if __name__ == "__main__":
 
         model.build_model_without_homogeneity_constraints()
 
-        found_feasible_solution, total_constraints_added, objective_value_per_iteration, c1_constraints_added_per_iteration, c2_constraints_added_per_iteration, inter_constraints_added_per_iteration = model.row_generation_model_solver()
+        found_feasible_solution, total_constraints_added, objective_value_per_iteration, c1_constraints_added_per_iteration, c2_constraints_added_per_iteration, inter_constraints_added_per_iteration, inter_vars_added_per_iteration = model.row_generation_model_solver()
     else:
         model.build_full_model()
         model.solve_full_model()
@@ -68,11 +68,12 @@ if __name__ == "__main__":
             else:
                 logger.solver("No feasible solution found.")
             logger.solver(f"Total constraints added: {total_constraints_added}")
+            logger.solver(f"Total vars added: {sum(inter_vars_added_per_iteration)}")
             logger.solver(f"Objective value per iteration: {objective_value_per_iteration}")
             logger.solver(f"Constraints added per iteration 3C1: {c1_constraints_added_per_iteration}")
             logger.solver(f"Constraints added per iteration 3C2: {c2_constraints_added_per_iteration}")
             logger.solver(f"Constraints added per iteration intern: {inter_constraints_added_per_iteration}")
-
+            logger.solver(f"var added per iteration intern: {inter_vars_added_per_iteration}")
         # Save results
         save_run_results(
             gamma_params=GammaParameters(),

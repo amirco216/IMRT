@@ -1,0 +1,1 @@
+this data logger file has a mistake, it assumes is cummulative at iteration, i.e if it writes that the first took 10 seconds and the seconds 20, it means that they both took 10 seconds.

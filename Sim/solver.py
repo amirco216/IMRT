@@ -1,5 +1,8 @@
 import time
 import random
+from time import process_time
+from turtledemo.penrose import start
+
 import numpy as np
 from typing import List, Tuple
 import gurobipy as gp
@@ -60,7 +63,7 @@ def min_cost_flow(
     return float(m.ObjVal), delta_stars, solve_time
 
 
-def run(
+def run_mcf(
         n: int,
         edges: list,
         d_v_u: list,
@@ -72,6 +75,7 @@ def run(
         enviroment: gp.Env = None,
         networkAlg: bool = False
 ) -> Tuple[float, List[float], float]:
+    start = time.time()
     """
     Wrapper for the standard graph min-cost flow execution.
     """
@@ -87,13 +91,10 @@ def run(
     min_cost, delta_stars, solve_time = min_cost_flow(
         edges, unit_costs, demands, enviroment=enviroment, networkAlg=int(networkAlg)
     )
-
-    if min_cost == 0 or sum_left == 0:
-        return -1.0, [], solve_time
-    return (min_cost + sum_left), delta_stars, solve_time
+    return (min_cost + sum_left), delta_stars, time.time()-start
 
 
-def run_shortest_path(
+def run_transport(
         n: int,
         edges: tuple,
         costs: tuple,
@@ -106,6 +107,7 @@ def run_shortest_path(
         enviroment: gp.Env = None,
         networkAlg: bool = False
 ) -> Tuple[float, List[float], float]:
+    start = time.time()
     """
     Wrapper for the shortest path graph min-cost flow execution.
     """
@@ -130,41 +132,42 @@ def run_shortest_path(
 
     if min_cost == 0 or sum_left == 0:
         return -1.0, [], solve_time
-    return (min_cost + sum_left), delta_stars, solve_time
+    return (min_cost + sum_left), delta_stars, time.time()-start
 
 
-def run_basic(n, gamma, sigma, v_u_up, v_u_down, d_v_u, mu):
-    """
-    Original LP basic setup without the network flow structure.
-    """
-    m = gp.Model("Basic")
+def run_basic(n, gamma, sigma, v_u_up, v_u_down, d_v_u, mu, enviroment):
+    start = time.time()
+
+    m = gp.Model(env=enviroment)
     m.setParam("outputFlag", 0)
     m.ModelSense = GRB.MAXIMIZE
 
+    # Ensure inputs are numpy arrays for native Gurobi MVar compatibility
     d_v = np.array(d_v_u[0])
     d_u = np.array(d_v_u[1])
 
-    v = m.addMVar(n, name="v", obj=d_v)
-    u = m.addMVar(n, name="u", obj=-mu * d_u)
+    v_lb = np.array(v_u_down[0])
+    v_ub = np.array(v_u_up[0])
+    u_lb = np.array(v_u_down[1])
+    u_ub = np.array(v_u_up[1])
 
-    idx = range(0, n)
-    m.addConstrs((v[i] <= v_u_up[0][i] for i in idx), name="v_up")
-    m.addConstrs((v[i] >= v_u_down[0][i] for i in idx), name="v_low")
-    m.addConstrs((u[i] <= v_u_up[1][i] for i in idx), name="u_up")
-    m.addConstrs((u[i] >= v_u_down[1][i] for i in idx), name="u_low")
+    # 1. USE DIRECT BOUNDS (lb/ub)
+    v = m.addMVar(n, lb=v_lb, ub=v_ub, name="v", obj=d_v)
+    u = m.addMVar(n, lb=u_lb, ub=u_ub, name="u", obj=-mu * d_u)
 
-    m.addConstrs((u[i] - v[i] <= gamma for i in idx), name="uv_gamma_pos")
-    m.addConstrs((v[i] - u[i] <= gamma for i in idx), name="uv_gamma_neg")
+    # 2. VECTORIZED CONSTRAINTS (No Python 'for' loops!)
+    m.addConstr(u - v <= gamma, name="uv_gamma_pos")
+    m.addConstr(v - u <= gamma, name="uv_gamma_neg")
 
-    idx_smooth = range(1, n)
-    m.addConstrs((v[i] - v[i - 1] <= sigma for i in idx_smooth), name="v_smooth_pos")
-    m.addConstrs((v[i - 1] - v[i] <= sigma for i in idx_smooth), name="v_smooth_neg")
-    m.addConstrs((u[i] - u[i - 1] <= sigma for i in idx_smooth), name="u_smooth_pos")
-    m.addConstrs((u[i - 1] - u[i] <= sigma for i in idx_smooth), name="u_smooth_neg")
+    # 3. VECTORIZED SLICING FOR SMOOTHNESS CONSTRAINTS
+    m.addConstr(v[1:] - v[:-1] <= sigma, name="v_smooth_pos")
+    m.addConstr(v[:-1] - v[1:] <= sigma, name="v_smooth_neg")
+    m.addConstr(u[1:] - u[:-1] <= sigma, name="u_smooth_pos")
+    m.addConstr(u[:-1] - u[1:] <= sigma, name="u_smooth_neg")
 
     m.optimize()
-    return m.ObjVal
 
+    return m.ObjVal, time.time() - start
 
 def all_run(n: int, sub_runs: int, seed: int) -> Tuple[List[float], List[float], float]:
     """
@@ -183,8 +186,8 @@ def all_run(n: int, sub_runs: int, seed: int) -> Tuple[List[float], List[float],
 
     random.seed(seed)
 
-    time_log = [[], [], [], []]
-    max_sub_run = [0.0, 0.0, 0.0, 0.0]
+    time_log = [[], [], [], [], []]
+    max_sub_run = [0.0, 0.0, 0.0, 0.0, 0.0]
 
     # Calculate Overhead Data
     start_time_overhead = time.perf_counter()
@@ -207,30 +210,31 @@ def all_run(n: int, sub_runs: int, seed: int) -> Tuple[List[float], List[float],
         d_v_u = graphs.set_D(n)
 
         # Option 0
-        val0, delta0, t0 = run(n, edges, d_v_u, v_u_up, v_u_down, gamma, sigma, mu, enviroment=enviroment,
+        val0, delta0, t0 = run_mcf(n, edges, d_v_u, v_u_up, v_u_down, gamma, sigma, mu, enviroment=enviroment,
                                networkAlg=False)
 
         # Option 1
-        val1, delta1, t1 = run_shortest_path(n, all_edges, all_costs, d_v_u, v_u_up, v_u_down, gamma, sigma, mu,
+        val1, delta1, t1 = run_transport(n, all_edges, all_costs, d_v_u, v_u_up, v_u_down, gamma, sigma, mu,
                                              enviroment=enviroment, networkAlg=False)
 
         # Option 2
-        val2, delta2, t2 = run(n, edges, d_v_u, v_u_up, v_u_down, gamma, sigma, mu, enviroment=enviroment,
+        val2, delta2, t2 = run_mcf(n, edges, d_v_u, v_u_up, v_u_down, gamma, sigma, mu, enviroment=enviroment,
                                networkAlg=True)
 
         # Option 3
-        val3, delta3, t3 = run_shortest_path(n, all_edges, all_costs, d_v_u, v_u_up, v_u_down, gamma, sigma, mu,
+        val3, delta3, t3 = run_transport(n, all_edges, all_costs, d_v_u, v_u_up, v_u_down, gamma, sigma, mu,
                                              enviroment=enviroment, networkAlg=True)
+        val4, t4 = run_basic(n, gamma, sigma, v_u_up, v_u_down, d_v_u, mu, enviroment = enviroment)
+        current_times = [t0, t1, t2, t3, t4]
 
-        current_times = [t0, t1, t2, t3]
 
         # Track times
-        for i in range(4):
+        for i in range(5):
             time_log[i].append(current_times[i])
             if max_sub_run[i] < current_times[i]:
                 max_sub_run[i] = current_times[i]
 
     # Sum up the times for each option
-    total_time_log = [float(np.sum(np.array(time_log[i]))) for i in range(4)]
+    total_time_log = [float(np.sum(np.array(time_log[i]))) for i in range(5)]
 
     return total_time_log, max_sub_run, overhead_time

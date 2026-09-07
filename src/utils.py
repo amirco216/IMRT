@@ -17,89 +17,157 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def solve_adversarial_mcf(d_v: np.ndarray, d_u: np.ndarray, mu: float, N: int,
-                          gamma_vu: float, sigma: float,
-                          phi_bar_v: np.ndarray, phi_underbar_v: np.ndarray,
-                          phi_bar_u: np.ndarray, phi_underbar_u: np.ndarray,
-                          env: gp.Env = None, extract_primal: bool = False):
+def create_A(N: int):
     """
-    Solves the Minimum Cost Flow (MCF) dual problem for the inter-fractional
-    homogeneity constraint.
+    Generates the lexicographically ordered node-arc incidence matrix for
+    the adversarial MCF problem for any N fractions.
+
+    Nodes are indexed as:
+    0 to N-1     : Voxel v at fractions 0 to N-1
+    N to 2N-1    : Voxel u at fractions 0 to N-1
+    2N           : Dummy node (D)
     """
-    m = gp.Model("MCF_Adversarial", env=env)
-    m.Params.LogToConsole = 0
-    m.Params.NetworkAlg = 1  # Use Network Simplex for maximum speed
-    m.setParam('OutputFlag', 0)
-    dummy = 2 * N
-    supplies = np.zeros(2 * N + 1)
-    supplies[0:N] = d_v
-    supplies[N:2 * N] = -mu * d_u
-    supplies[dummy] = -np.sum(supplies[0:2 * N])
+    edges = []
+    dummy_node = 2 * N
 
-    flow_balance = {i: gp.LinExpr() for i in range(2 * N + 1)}
-
-    def add_edge(i, j, cost):
-        z = m.addVar(lb=0.0, obj=cost, vtype=GRB.CONTINUOUS)
-        flow_balance[i] += z
-        flow_balance[j] -= z
-
+    # 1. Generate all edges based on the solve_adversarial_mcf logic
     for f in range(N):
         idx_v = f
         idx_u = N + f
 
         # Spatial bounds
-        add_edge(idx_v, idx_u, gamma_vu)
-        add_edge(idx_u, idx_v, gamma_vu)
+        edges.append((idx_v, idx_u))
+        edges.append((idx_u, idx_v))
 
-        # Absolute bounds (dummy node connections)
-        # Edge v -> D enforces upper bound: pi_v - pi_D <= phi_bar
-        add_edge(idx_v, dummy, phi_bar_v[f])
-        add_edge(idx_u, dummy, phi_bar_u[f])
-        # Edge D -> v enforces lower bound: pi_D - pi_v <= -phi_underbar
-        add_edge(dummy, idx_v, -phi_underbar_v[f])
-        add_edge(dummy, idx_u, -phi_underbar_u[f])
+        # Absolute bounds
+        edges.append((idx_v, dummy_node))
+        edges.append((idx_u, dummy_node))
+        edges.append((dummy_node, idx_v))
+        edges.append((dummy_node, idx_u))
 
         # Temporal bounds
         if f < N - 1:
-            add_edge(idx_v, idx_v + 1, sigma)
-            add_edge(idx_v + 1, idx_v, sigma)
-            add_edge(idx_u, idx_u + 1, sigma)
-            add_edge(idx_u + 1, idx_u, sigma)
+            edges.append((idx_v, idx_v + 1))
+            edges.append((idx_v + 1, idx_v))
+            edges.append((idx_u, idx_u + 1))
+            edges.append((idx_u + 1, idx_u))
 
-    constrs = []
-    for i in range(2 * N + 1):
-        c = m.addConstr(flow_balance[i] == supplies[i])
-        constrs.append(c)
+    # 2. Sort edges lexicographically (ascending by start_node, then end_node)
+    edges.sort()
 
+    # 3. Define matrix dimensions (dropping the dummy node row)
+    num_rows = 2 * N
+    num_cols = len(edges)
+
+    # 4. Initialize and populate the matrix A
+    A = np.zeros((num_rows, num_cols), dtype=int)
+
+    for col_idx, (start_node, end_node) in enumerate(edges):
+        # -1 for flow leaving (if not dummy node)
+        if start_node < num_rows:
+            A[start_node, col_idx] = -1
+
+        # +1 for flow entering (if not dummy node)
+        if end_node < num_rows:
+            A[end_node, col_idx] = 1
+
+    return A, edges
+
+
+def create_c(phi_bar_v: np.ndarray, phi_underbar_v: np.ndarray,
+             phi_bar_u: np.ndarray, phi_underbar_u: np.ndarray,
+             gamma_vu: float, sigma: float, N: int, edges: list) -> np.ndarray:
+    """
+    Creates the objective vector c for the cost of each edge.
+    """
+    num_edges = len(edges)
+    dummy = 2 * N
+    c = np.zeros(num_edges)
+
+    for i, (start, end) in enumerate(edges):
+        # Absolute bounds (edges to/from dummy node)
+        if start == dummy:
+            c[i] = phi_bar_v[end] if end < N else phi_bar_u[end - N]
+        elif end == dummy:
+            c[i] = -phi_underbar_v[start] if start < N else -phi_underbar_u[start - N]
+
+        # Spatial bounds (between v and u for the same fraction)
+        elif (start < N and end >= N) or (start >= N and end < N):
+            c[i] = gamma_vu
+
+        # Temporal bounds (between adjacent fractions for the same voxel)
+        else:
+            c[i] = sigma
+
+    return c
+
+def solve_adversarial_mcf(d_v: np.ndarray, d_u: np.ndarray, mu: float, N: int,
+                                 gamma_vu: float, sigma: float,
+                                 phi_bar_v: np.ndarray, phi_underbar_v: np.ndarray,
+                                 phi_bar_u: np.ndarray, phi_underbar_u: np.ndarray,
+                                 A: np.ndarray, edges: np.ndarray,
+                                 env: gp.Env = None, extract_primal: bool = False):
+    """
+    Solves the MCF dual problem for a single (v, u) pair using Gurobi's Matrix API.
+    A is expected to be a standard dense NumPy array of shape (2N, num_edges).
+    """
+    num_edges = len(edges)
+    dummy = 2 * N
+
+    # 1. Build the b vector (Supplies)
+    b = np.zeros(2 * N)
+    b[0:N] = d_v
+    b[N:2 * N] = -mu * d_u
+
+    # 2. Build the c vector (Costs) aligned with the provided edge order
+    c =  create_c(phi_bar_v, phi_underbar_v,
+             phi_bar_u, phi_underbar_u,
+             gamma_vu, sigma, N, edges)
+
+    # 3. Initialize Gurobi Model
+    m = gp.Model("MCF_Single_Matrix", env=env)
+    m.Params.LogToConsole = 0
+    m.Params.NetworkAlg = 1  # Network Simplex is highly efficient here
+    m.setParam('OutputFlag', 0)
+
+    # 4. Define variables as an MVar (No loops)
+    x = m.addMVar(shape=num_edges, lb=0.0, vtype=GRB.CONTINUOUS, name="x")
+
+    # 5. Define Objective: c^T * x
+    m.setObjective(c @ x, GRB.MINIMIZE)
+
+    # 6. Define Constraints: A * x = b (No loops, natively accepts dense NumPy A)
+    constrs = m.addMConstr(A, x, GRB.EQUAL, b, name="flow")
+
+    # 7. Optimize
     m.optimize()
 
+    # 8. Extract results
     if m.Status == GRB.OPTIMAL:
         violation_value = m.ObjVal
 
-        # Pass 1: Stop here to save memory if we just need the violation value
         if not extract_primal:
             return violation_value, None, None
 
-        # Pass 2: Extract primal phi values from shadow prices
-        phi_star = np.array([c.Pi for c in constrs])
-        phi_star_shifted = phi_star - phi_star[dummy]  # Normalize against dummy node
+        # Extract shadow prices (Pi) directly from the MConstr object
+        # Since the dummy node row was dropped from A, these are automatically normalized
+        phi_star = constrs.Pi
 
-        return violation_value, phi_star_shifted[0:N], phi_star_shifted[N:2 * N]
+        return violation_value, phi_star[0:N], phi_star[N:2 * N]
+
     else:
-        return 0.0, None, None
+        return None, None, None
 
 
-def check_inter_homogeneity_worker(v, iterable_list, d_1_val, d_2_val,
+def check_inter_homogeneity_worker(v, all_voxels_list, d_1_val, d_2_val,
                                    phi_bar_1, phi_bar_2, phi_underbar_1, phi_underbar_2,
-                                   gamma_matrix, sigma, mu, N, tol,
-                                   max_constraints_per_voxel):  # <--- NEW PARAMETER
+                                   gamma_matrix, sigma, mu, N, tol, v_old,
+                                   max_return_limit, A, edges):  # <--- RENAMED PARAMETER
     """
     Evaluates violations for voxel 'v' against all 'u' in parallel.
-    Returns only the top N worst violations for this specific voxel.
+    Returns up to `max_return_limit` constraints to prevent memory overflow
+    before the main thread does a global sort.
     """
-    import numpy as np
-    import gurobipy as gp
-    from utils import solve_adversarial_mcf  # Ensure local access
 
     violations_v = []
     d_v = np.array([d_1_val[v], d_2_val[v]])
@@ -109,6 +177,12 @@ def check_inter_homogeneity_worker(v, iterable_list, d_1_val, d_2_val,
     with gp.Env(empty=True) as local_env:
         local_env.setParam('OutputFlag', 0)
         local_env.start()
+
+        # Determine which voxels to check against
+        if v_old is not None:
+            iterable_list = np.setdiff1d(all_voxels_list, v_old)
+        else:
+            iterable_list = all_voxels_list
 
         for u in iterable_list:
             if v == u: continue
@@ -122,19 +196,19 @@ def check_inter_homogeneity_worker(v, iterable_list, d_1_val, d_2_val,
                 d_v=d_v, d_u=d_u, mu=mu, N=N, gamma_vu=gamma_vu, sigma=sigma,
                 phi_bar_v=phi_bar_v, phi_underbar_v=phi_underbar_v,
                 phi_bar_u=phi_bar_u, phi_underbar_u=phi_underbar_u,
-                env=local_env, extract_primal=False
+                A=A, edges=edges, env=local_env, extract_primal=False
             )
 
             if val > tol:
                 violations_v.append((val, v, u))
 
-    # --- LOCAL FILTERING ---
-    # Sort violations for THIS voxel by magnitude and keep only the top N
+    # --- LOCAL MEMORY SAFEGUARD ---
+    # Sort violations for THIS voxel by magnitude and keep up to the global limit
     violations_v.sort(key=lambda item: item[0], reverse=True)
-    return violations_v[:max_constraints_per_voxel]
+    return violations_v[:max_return_limit]
 
 
-def load_liver_data_mat(filepath: str) -> tuple[csc_matrix, np.ndarray, csc_matrix, np.ndarray, np.ndarray, np.ndarray]:
+def load_liver_data_mat(filepath: str) -> tuple[csc_matrix, np.ndarray, csc_matrix, np.ndarray, np.ndarray, np.ndarray, np.array]:
     logger.preprocess("Loading liver data from %s", filepath)
     mat_data = loadmat(filepath, squeeze_me=True)  # squeeze to remove singleton dimensions
 
@@ -392,7 +466,7 @@ def save_run_results(
         solution_dict: dict[str, Any],
 ):
     # Folder name based on solution method and constraint count
-    folder_name = f"{opt_params.solution_method.name}_{opt_params.n_most_violated_constraints}"
+    folder_name = f"{opt_params.solution_method.name}_{opt_params.n_most_violated_constraints}_{opt_params.homogeneity_solver.name}"
     is_debug = opt_params.debug
     if is_debug:
         folder_path = os.path.join("results", f"mu_F_{opt_params.mu_F}_mu_{opt_params.mu}_H3_debug", folder_name)

@@ -53,30 +53,48 @@ def save_overhead(n, value, file_path):
 
 def save_block(n, values, file_path):
     _ensure_dir(file_path)
-    if len(values) != 4: raise ValueError("You must pass exactly 4 values")
-    bin_map = {5: 0, 10: 4, 20: 8, 30: 12}
-    if n not in bin_map: raise ValueError(f"n={n} is not in the bin map")
-    start, end = bin_map[n], bin_map[n] + 4
+
+    # 1. Update validation to expect 5 values
+    if len(values) != 5:
+        raise ValueError("You must pass exactly 5 values")
+
+    # 2. Update bin_map spacing (0, 5, 10, 15 instead of 0, 4, 8, 12)
+    bin_map = {5: 0, 10: 5, 20: 10, 30: 15}
+    if n not in bin_map:
+        raise ValueError(f"n={n} is not in the bin map")
+
+    start = bin_map[n]
 
     rows = []
     if os.path.exists(file_path):
         with open(file_path, "r", newline="") as f:
             rows = list(csv.reader(f))
 
-    # Create header if file is new
+    # 3. Add the 5th header option (Opt4)
     if not rows:
         header = []
         for val in [5, 10, 20, 30]:
-            header.extend([f"n={val}_Opt0", f"n={val}_Opt1", f"n={val}_Opt2", f"n={val}_Opt3"])
+            header.extend([
+                f"n={val}_mcf_no_Alg",
+                f"n={val}_transport_no_Alg",
+                f"n={val}_mcf_Alg",
+                f"n={val}_transport_Alg",
+                f"n={val}_basic"
+            ])
         rows.append(header)
 
     header = rows[0]
     row_index = 1
+
     while True:
-        if len(rows) <= row_index: rows.append([""] * len(header))
+        if len(rows) <= row_index:
+            rows.append([""] * len(header))
         row = rows[row_index]
-        if row[start:start + 4] == ["", "", "", ""]:
-            for i in range(4): row[start + i] = values[i]
+
+        # 4. Check for 5 empty strings instead of 4
+        if row[start:start + 5] == ["", "", "", "", ""]:
+            for i in range(5):
+                row[start + i] = values[i]
             break
         row_index += 1
 
@@ -85,7 +103,7 @@ def save_block(n, values, file_path):
 
 
 def create_consolidated_stats(run_time_file, overhead_file, max_sub_run_file, output_file):
-    # 1. Check if files actually exist and have data [cite: 13, 20]
+    # 1. Check if files actually exist and have data
     for f in [run_time_file, overhead_file, max_sub_run_file]:
         if not os.path.exists(f) or os.path.getsize(f) < 20:
             print(f"Skipping consolidation: {f} is missing or empty.")
@@ -105,19 +123,27 @@ def create_consolidated_stats(run_time_file, overhead_file, max_sub_run_file, ou
     df_msr = pd.read_csv(max_sub_run_file)
     max_msr = df_msr.max().to_frame(name='max sub run')
 
-    # 5. The Fix: Create a join key that works for both styles
-    # Extracts the digits from strings like 'n = 5_0' or 'n=5'
+    # 5. Create Join Keys
+    # Extract 'n_val' from RT and OH to map the correct overhead to the correct options
     stats_rt['n_val'] = stats_rt.index.map(
         lambda x: re.search(r'(\d+)', str(x)).group(1) if re.search(r'(\d+)', str(x)) else None)
+
     stats_oh['n_val'] = stats_oh.index.map(
         lambda x: re.search(r'(\d+)', str(x)).group(1) if re.search(r'(\d+)', str(x)) else None)
-    max_msr['n_val'] = max_msr.index.map(
-        lambda x: re.search(r'(\d+)', str(x)).group(1) if re.search(r'(\d+)', str(x)) else None)
 
-    # 6. Merge everything
-    merged = pd.merge(stats_rt, stats_oh, on='n_val', how='inner')
-    merged = pd.merge(merged, max_msr, on='n_val', how='inner')
+    # 6. Merge everything safely
+    # Merge RT and MSR directly on their exact names (e.g., "n=5_Opt0")
+    merged = pd.merge(stats_rt, max_msr, left_index=True, right_index=True, how='left')
 
-    merged.set_index('n_val', inplace=True)
+    # Reset index temporarily to keep the names (like "n=5_Opt0") safe in a column called "Configuration"
+    merged = merged.reset_index().rename(columns={'index': 'Configuration'})
+
+    # Merge the Overhead stats using the 'n_val' key (e.g., mapping n=5 overhead to all n=5 options)
+    merged = pd.merge(merged, stats_oh, on='n_val', how='left')
+
+    # 7. Cleanup and Save
+    merged.set_index('Configuration', inplace=True)
+    merged.drop(columns=['n_val'], inplace=True)  # Clean up the helper column
+
     merged.to_csv(output_file)
     return merged
