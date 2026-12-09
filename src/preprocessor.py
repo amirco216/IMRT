@@ -1,11 +1,11 @@
 import utils
 import numpy as np
 from config import GammaParameters, ProjectionParameters
-import logging
+from logger_config import get_logger
 from tabulate import tabulate
 from scipy.sparse import csc_matrix
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class Preprocessor:

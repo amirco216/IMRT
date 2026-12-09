@@ -12,9 +12,9 @@ from scipy.sparse import csc_matrix, issparse, vstack
 from scipy.sparse.csgraph import shortest_path
 import numpy as np
 from config import GammaParameters, ProjectionParameters, OptimizationParameters
-import logging
+from logger_config import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def create_A(N: int):
@@ -397,6 +397,22 @@ def compute_constraint_3c_2_coefficient_matrix(phi_bar_f, phi_underbar_f, gamma_
     return M
 
 
+def results_folder(opt_params: OptimizationParameters) -> str:
+    """
+    Folder where everything of one run is written (solution, run_info, logs, .sol/.ilp):
+    results/mu_F_<mu_F>_mu_<mu>_H3[_N<N>][_debug]/<method>_<n_most_violated>_<homogeneity_solver>
+    N=2 has no _N suffix so existing results keep their names; other N get their
+    own folder so runs with different N do not overwrite each other.
+    """
+    run_dir = f"mu_F_{opt_params.mu_F}_mu_{opt_params.mu}_H3"
+    if opt_params.N != 2:
+        run_dir += f"_N{opt_params.N}"
+    if opt_params.debug:
+        run_dir += "_debug"
+    method_dir = f"{opt_params.solution_method.name}_{opt_params.n_most_violated_constraints}_{opt_params.homogeneity_solver.name}"
+    return os.path.join("results", run_dir, method_dir)
+
+
 def save_run_results(
         gamma_params: GammaParameters,
         proj_params: ProjectionParameters,
@@ -405,16 +421,7 @@ def save_run_results(
         peak_memory_mb: float,
         solution_dict: dict[str, Any],
 ):
-    # Folder name based on solution method and constraint count
-    folder_name = f"{opt_params.solution_method.name}_{opt_params.n_most_violated_constraints}_{opt_params.homogeneity_solver.name}"
-    # Runs with different N must not overwrite each other. N=2 keeps the original
-    # folder name so existing results and the scrapper paths stay valid.
-    run_dir = f"mu_F_{opt_params.mu_F}_mu_{opt_params.mu}_H3"
-    if opt_params.N != 2:
-        run_dir += f"_N{opt_params.N}"
-    if opt_params.debug:
-        run_dir += "_debug"
-    folder_path = os.path.join("results", run_dir, folder_name)
+    folder_path = results_folder(opt_params)
 
     os.makedirs(folder_path, exist_ok=True)
 

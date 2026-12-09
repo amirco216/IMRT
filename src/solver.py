@@ -1,12 +1,12 @@
 from preprocessor import Preprocessor
 from model import Model
 from config import OptimizationParameters, GammaParameters, ProjectionParameters
-from utils import MemoryMonitor, save_run_results
-from logger_config import configure_logging, add_file_logger
+from utils import MemoryMonitor, save_run_results, results_folder
+from logger_config import configure_logging, add_file_logger, get_logger
 import logging
 import os
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 if __name__ == "__main__":
     configure_logging()
     optimization_params = OptimizationParameters()
@@ -15,12 +15,8 @@ if __name__ == "__main__":
     preprocessor.check_phi_bounds()
     preprocessor.print_min_max_projections()
     preprocessor.print_sample_projections()
-    # 2. Determine the folder path (matching the logic in your model.py and utils.py)
-    folder_name = f"{optimization_params.solution_method.name}_{optimization_params.n_most_violated_constraints}_{optimization_params.homogeneity_solver.name}"
-    if optimization_params.debug:
-        folder_path = f"results/mu_F_{optimization_params.mu_F}_mu_{optimization_params.mu}_H3_debug/{folder_name}"
-    else:
-        folder_path = f"results/mu_F_{optimization_params.mu_F}_mu_{optimization_params.mu}_H3/{folder_name}"
+    # 2. Folder of this run (same one save_run_results and the model write to)
+    folder_path = results_folder(optimization_params)
 
     # 3. Trigger the file logger to start saving to this folder
     add_file_logger(folder_path)

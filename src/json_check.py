@@ -9,10 +9,10 @@ from operator import truediv
 from config import OptimizationParameters, ProjectionParameters
 from utils import load_saved_solution, check_inter_homogeneity_worker, create_A
 from preprocessor import Preprocessor
-from logger_config import configure_logging
+from logger_config import configure_logging, get_logger
 import logging
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = "data/liverEx_2.mat") -> tuple[
@@ -184,8 +184,6 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
 
 
 if __name__ == "__main__":
-    from logger_config import configure_logging
-
     configure_logging()
 
     # Using the exact directory naming structure you provided

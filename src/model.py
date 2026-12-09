@@ -6,11 +6,11 @@ from gurobipy import GRB
 import numpy as np
 from scipy.sparse import csc_matrix, hstack, eye, diags
 import os
-import logging
-from utils import check_inter_homogeneity_worker, solve_adversarial_mcf, create_A, create_c
+from logger_config import get_logger
+from utils import results_folder, check_inter_homogeneity_worker, solve_adversarial_mcf, create_A, create_c
 from joblib import Parallel, delayed
 from tqdm import tqdm
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class Model:
@@ -42,23 +42,17 @@ class Model:
         # Create Gurobi environment
         self._env = gp.Env(empty=True)
         self._env.setParam(GRB.Param.OutputFlag, 1)
+        # Gurobi output still reaches our logger (shown as [GUROBI] and saved to run_process.log);
+        # this only stops Gurobi from also printing it raw, which showed every line twice.
+        self._env.setParam(GRB.Param.LogToConsole, 0)
         self._env.start()
 
         # Create model using this environment
         self._model = gp.Model(env=self._env)
-        self._folder_name = f"{self._optimization_parameters.solution_method.name}_{self._n_most_violated_constraints}_{self._optimization_parameters.homogeneity_solver.name}"
-        if debug:
-            os.makedirs(f"results/mu_F_{self._mu_F}_mu_{self._mu}_H3_debug/{self._folder_name}",
-                        exist_ok=True)
-        else:
-            os.makedirs(f"results/mu_F_{self._mu_F}_mu_{self._mu}_H3/{self._folder_name}", exist_ok=True)
-        # Write Gurobi logs to file (but NOT to console)
-        if debug:
-            self._model.setParam(GRB.Param.LogFile,
-                                 f"results/mu_F_{self._mu_F}_mu_{self._mu}_H3_debug/{self._folder_name}/gurobi.log")
-        else:
-            self._model.setParam(GRB.Param.LogFile,
-                                 f"results/mu_F_{self._mu_F}_mu_{self._mu}_H3/{self._folder_name}/gurobi.log")
+        self._results_folder = results_folder(self._optimization_parameters)
+        os.makedirs(self._results_folder, exist_ok=True)
+        # Write Gurobi logs to file
+        self._model.setParam(GRB.Param.LogFile, os.path.join(self._results_folder, "gurobi.log"))
         self._model.setParam(GRB.Param.DualReductions, 0)
         self._model.setParam(GRB.Param.Method, self._optimization_parameters.solution_method.value)
 
@@ -599,21 +593,13 @@ class Model:
 
         if self._model_status == GRB.OPTIMAL:
             logger.model("Row generation: Optimal solution found.")
-            if self._debug:
-                self._model.write(
-                    f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3_debug/{self._folder_name}/debug_rowgen_model.sol")
-            else:
-                self._model.write(
-                    f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3/{self._folder_name}/rowgen_model.sol")
+            prefix = "debug_" if self._debug else ""
+            self._model.write(os.path.join(self._results_folder, f"{prefix}rowgen_model.sol"))
         elif self._model_status == GRB.INFEASIBLE:
             logger.model("Row generation model is infeasible. Computing IIS...")
             self._model.computeIIS()
-            if self._debug:
-                self._model.write(
-                    f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3_debug/{self._folder_name}/debug_rowgen_model.ilp")
-            else:
-                self._model.write(
-                    f"results/mu_F_{self._optimization_parameters.mu_F}_mu_{self._optimization_parameters.mu}_H3/{self._folder_name}/rowgen_model.ilp")
+            prefix = "debug_" if self._debug else ""
+            self._model.write(os.path.join(self._results_folder, f"{prefix}rowgen_model.ilp"))
         else:
             logger.model(f"Solver ended with status code: {self._model_status}")
 
