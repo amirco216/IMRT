@@ -159,20 +159,20 @@ def solve_adversarial_mcf(d_v: np.ndarray, d_u: np.ndarray, mu: float, N: int,
         return None, None, None
 
 
-def check_inter_homogeneity_worker(v, all_voxels_list, d_1_val, d_2_val,
-                                   phi_bar_1, phi_bar_2, phi_underbar_1, phi_underbar_2,
+def check_inter_homogeneity_worker(v, all_voxels_list, d_val, phi_bar, phi_underbar,
                                    gamma_matrix, sigma, mu, N, tol, v_old,
-                                   max_return_limit, A, edges):  # <--- RENAMED PARAMETER
+                                   max_return_limit, A, edges):
     """
     Evaluates violations for voxel 'v' against all 'u' in parallel.
+    d_val, phi_bar and phi_underbar have shape (N, number_of_voxels); row f holds fraction f+1.
     Returns up to `max_return_limit` constraints to prevent memory overflow
     before the main thread does a global sort.
     """
 
     violations_v = []
-    d_v = np.array([d_1_val[v], d_2_val[v]])
-    phi_bar_v = np.array([phi_bar_1[v], phi_bar_2[v]])
-    phi_underbar_v = np.array([phi_underbar_1[v], phi_underbar_2[v]])
+    d_v = d_val[:, v]
+    phi_bar_v = phi_bar[:, v]
+    phi_underbar_v = phi_underbar[:, v]
 
     with gp.Env(empty=True) as local_env:
         local_env.setParam('OutputFlag', 0)
@@ -187,9 +187,9 @@ def check_inter_homogeneity_worker(v, all_voxels_list, d_1_val, d_2_val,
         for u in iterable_list:
             if v == u: continue
 
-            d_u = np.array([d_1_val[u], d_2_val[u]])
-            phi_bar_u = np.array([phi_bar_1[u], phi_bar_2[u]])
-            phi_underbar_u = np.array([phi_underbar_1[u], phi_underbar_2[u]])
+            d_u = d_val[:, u]
+            phi_bar_u = phi_bar[:, u]
+            phi_underbar_u = phi_underbar[:, u]
             gamma_vu = gamma_matrix[v, u]
 
             val, _, _ = solve_adversarial_mcf(
@@ -343,118 +343,58 @@ def compute_phi_bar_1(phi_bar_0: np.ndarray, gamma_matrix: np.ndarray) -> np.nda
     return phi_bar_1
 
 
-def compute_phi_underbar_2(phi_underbar_1: np.ndarray, sigma: float) -> np.ndarray:
-    logger.preprocess("Computing phi_underbar_2...")
-    phi_underbar_2 = np.maximum(phi_underbar_1 - sigma, 0)
-    logger.preprocess("phi_underbar_2 computed successfully\n")
-    return phi_underbar_2
+def compute_phi_underbar_next(phi_underbar_prev: np.ndarray, sigma: float) -> np.ndarray:
+    """Lower bound of fraction f+1 from the lower bound of fraction f (f >= 1)."""
+    return np.maximum(phi_underbar_prev - sigma, 0)
 
 
-def compute_phi_bar_2(phi_bar_1: np.ndarray, sigma: float) -> np.ndarray:
-    logger.preprocess("Computing phi_bar_2...")
-    phi_bar_2 = np.minimum(phi_bar_1 + sigma, 1)
-    logger.preprocess("phi_bar_2 computed successfully\n")
-    return phi_bar_2
+def compute_phi_bar_next(phi_bar_prev: np.ndarray, sigma: float) -> np.ndarray:
+    """Upper bound of fraction f+1 from the upper bound of fraction f (f >= 1)."""
+    return np.minimum(phi_bar_prev + sigma, 1)
 
 
-import numpy as np
-from scipy.sparse import csc_matrix
-
-
-def compute_constraint_3c_1_coefficient_matrix(phi_bar_1, phi_underbar_1,
-                                               phi_bar_2, phi_underbar_2,
-                                               gamma_matrix) -> tuple[csc_matrix, csc_matrix]:
+def compute_constraint_3c_1_coefficient_matrix(phi_bar_f, phi_underbar_f, gamma_matrix) -> csc_matrix:
     """
-    Computes constraint 3c1 using batched processing and float32 precision
-    to minimize memory usage during the final vstack merge.
+    Coefficient matrix of constraint 3c1 for ONE fraction:
+    M[i, j] = max(phi_underbar_f[i], phi_bar_f[j] - gamma[i, j]).
+    Batched, float32 to limit memory during the final vstack merge.
     """
-    logger.preprocess("Computing constraint 3c 1 coefficient matrices (Batched float32)...")
-
-    # Check memory for logging
     mem_avail = psutil.virtual_memory().available / (1024 ** 2)
-    logger.preprocess(f"RAM available before computation: {mem_avail:.2f} MB")
+    logger.preprocess(f"RAM available before computing a 3c1 matrix: {mem_avail:.2f} MB")
 
-    def build_matrix_float32(under, bar, gamma):
-        n_voxels = gamma.shape[0]
-        batch_size = 1000
-        sparse_chunks = []
+    n_voxels = gamma_matrix.shape[0]
+    batch_size = 1000
+    sparse_chunks = []
+    for i in range(0, n_voxels, batch_size):
+        end = min(i + batch_size, n_voxels)
+        diff = phi_bar_f[None, :] - gamma_matrix[i:end, :]
+        batch_result = np.maximum(phi_underbar_f[i:end, None], diff)
+        sparse_chunks.append(csc_matrix(batch_result, dtype=np.float32))
+        del diff, batch_result
+    M = vstack(sparse_chunks, dtype=np.float32).tocsc()
 
-        for i in range(0, n_voxels, batch_size):
-            end = min(i + batch_size, n_voxels)
-
-            # Slice batch
-            gamma_batch = gamma[i:end, :]
-            under_batch = under[i:end]
-
-            # Compute dense batch in standard precision
-            diff = bar[None, :] - gamma_batch
-            batch_result = np.maximum(under_batch[:, None], diff)
-
-            # Convert to sparse AND downcast to float32 immediately to save 50% RAM
-            sparse_chunks.append(csc_matrix(batch_result, dtype=np.float32))
-
-            # Delete dense temporary arrays
-            del diff, batch_result
-
-        # Stack using float32 to ensure the final allocation is small
-        return vstack(sparse_chunks, dtype=np.float32).tocsc()
-
-    M_1 = build_matrix_float32(phi_underbar_1, phi_bar_1, gamma_matrix)
-    logger.preprocess("M_1 computed.")
-
-    M_2 = build_matrix_float32(phi_underbar_2, phi_bar_2, gamma_matrix)
-    logger.preprocess("M_2 computed.")
-
-    assert M_1.shape == gamma_matrix.shape, "M_1 must have the same shape as gamma_matrix"
-    assert M_2.shape == gamma_matrix.shape, "M_2 must have the same shape as gamma_matrix"
-
-    logger.test("Constraint 3c 1 coefficient matrices computed successfully\n")
-    return M_1, M_2
+    assert M.shape == gamma_matrix.shape, "M must have the same shape as gamma_matrix"
+    return M
 
 
-def compute_constraint_3c_2_coefficient_matrix(phi_bar_1, phi_underbar_1,
-                                               phi_bar_2, phi_underbar_2,
-                                               gamma_matrix) -> tuple[csc_matrix, csc_matrix]:
+def compute_constraint_3c_2_coefficient_matrix(phi_bar_f, phi_underbar_f, gamma_matrix) -> csc_matrix:
     """
-    Computes constraint 3c2 using batched processing and float32 precision.
+    Coefficient matrix of constraint 3c2 for ONE fraction:
+    M[i, j] = min(phi_underbar_f[i] + gamma[i, j], phi_bar_f[j]).
     """
-    logger.preprocess("Computing constraint 3c 2 coefficient matrices (Batched float32)...")
+    n_voxels = gamma_matrix.shape[0]
+    batch_size = 1000
+    sparse_chunks = []
+    for i in range(0, n_voxels, batch_size):
+        end = min(i + batch_size, n_voxels)
+        sum_val = phi_underbar_f[i:end, None] + gamma_matrix[i:end, :]
+        batch_result = np.minimum(sum_val, phi_bar_f[None, :])
+        sparse_chunks.append(csc_matrix(batch_result, dtype=np.float32))
+        del sum_val, batch_result
+    M = vstack(sparse_chunks, dtype=np.float32).tocsc()
 
-    def build_matrix_float32(under, bar, gamma):
-        n_voxels = gamma.shape[0]
-        batch_size = 1000
-        sparse_chunks = []
-
-        for i in range(0, n_voxels, batch_size):
-            end = min(i + batch_size, n_voxels)
-
-            # Slice batch
-            gamma_batch = gamma[i:end, :]
-            under_batch = under[i:end]
-
-            # Formula: min(under + gamma, bar)
-            sum_val = under_batch[:, None] + gamma_batch
-            batch_result = np.minimum(sum_val, bar[None, :])
-
-            # Convert to sparse AND downcast to float32
-            sparse_chunks.append(csc_matrix(batch_result, dtype=np.float32))
-
-            del sum_val, batch_result
-
-        # Stack using float32
-        return vstack(sparse_chunks, dtype=np.float32).tocsc()
-
-    M_1 = build_matrix_float32(phi_underbar_1, phi_bar_1, gamma_matrix)
-    logger.preprocess("M_1 computed.")
-
-    M_2 = build_matrix_float32(phi_underbar_2, phi_bar_2, gamma_matrix)
-    logger.preprocess("M_2 computed.")
-
-    assert M_1.shape == gamma_matrix.shape, "M_1 must have the same shape as gamma_matrix"
-    assert M_2.shape == gamma_matrix.shape, "M_2 must have the same shape as gamma_matrix"
-
-    logger.test("Constraint 3c 2 coefficient matrices computed successfully\n")
-    return M_1, M_2
+    assert M.shape == gamma_matrix.shape, "M must have the same shape as gamma_matrix"
+    return M
 
 
 def save_run_results(

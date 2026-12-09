@@ -11,7 +11,7 @@ if __name__ == "__main__":
     configure_logging()
     optimization_params = OptimizationParameters()
     # Initialize preprocessor
-    preprocessor = Preprocessor("data/liverEx_2.mat")
+    preprocessor = Preprocessor("data/liverEx_2.mat", optimization_params.N)
     preprocessor.check_phi_bounds()
     preprocessor.print_min_max_projections()
     preprocessor.print_sample_projections()

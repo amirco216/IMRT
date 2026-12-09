@@ -7,7 +7,7 @@ from tqdm import tqdm
 from operator import truediv
 
 from config import OptimizationParameters, ProjectionParameters
-from utils import load_saved_solution, check_inter_homogeneity_worker
+from utils import load_saved_solution, check_inter_homogeneity_worker, create_A
 from preprocessor import Preprocessor
 from logger_config import configure_logging
 import logging
@@ -30,9 +30,10 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
     d_underbar = sol["d_underbar"]
 
     # 2. Instantiate parameters and preprocessor
-    opt_params = OptimizationParameters()
+    N = x.shape[0]  # number of fractions = rows of the beamlet intensity matrix
+    opt_params = OptimizationParameters(N=N)
     proj_params = ProjectionParameters()
-    preprocessor = Preprocessor(mat_filepath)
+    preprocessor = Preprocessor(mat_filepath, N)
 
     D = preprocessor._D
     tol = 1e-6
@@ -77,158 +78,92 @@ def verify_solution_with_json_doses(solution_filepath: str, mat_filepath: str = 
         violations["Non-negativity"] = {"count": count_nn, "total": x.size,
                                         "msg": f"Beamlet intensities contain negative values."}
 
-    # 4. Calculate Physical Doses independently (d = D * x)
-    calc_d_1 = D.dot(x[0])
-    calc_d_2 = D.dot(x[1])
-    calc_T_1, calc_T_2 = calc_d_1[:T], calc_d_2[:T]
-    calc_H1_1, calc_H1_2 = calc_d_1[T:H1_end], calc_d_2[T:H1_end]
-    calc_H2_1, calc_H2_2 = calc_d_1[H1_end:H2_end], calc_d_2[H1_end:H2_end]
-    calc_H3_1, calc_H3_2 = calc_d_1[H2_end:H3_end], calc_d_2[H2_end:H3_end]
+    # 4. Calculate Physical Doses independently (d = D * x), one per fraction
+    groups = [("Tumor", "tumor", 0, T), ("H1", "organ1", T, H1_end),
+              ("H2", "organ2", H1_end, H2_end), ("H3", "organ3", H2_end, H3_end)]
+    calc = {name: [] for name, *_ in groups}
+    for f in range(N):
+        calc_d_f = D.dot(x[f])
+        for name, _, start, end in groups:
+            calc[name].append(calc_d_f[start:end])
 
-    # 5. Extract JSON Doses
-    # We use .get() and fallback to calculated doses just in case a key is missing from older JSONs
-    json_T_1 = np.array(sol.get("tumor_voxels_bio-adjusted_dosages_fraction_1", calc_T_1))
-    json_T_2 = np.array(sol.get("tumor_voxels_bio-adjusted_dosages_fraction_2", calc_T_2))
-
-    json_H1_1 = np.array(sol.get("organ1_voxels_bio-adjusted_dosages_fraction_1", calc_H1_1))
-    json_H1_2 = np.array(sol.get("organ1_voxels_bio-adjusted_dosages_fraction_2", calc_H1_2))
-
-    json_H2_1 = np.array(sol.get("organ2_voxels_bio-adjusted_dosages_fraction_1", calc_H2_1))
-    json_H2_2 = np.array(sol.get("organ2_voxels_bio-adjusted_dosages_fraction_2", calc_H2_2))
-
-    # Assuming the H3 key follows the same naming convention
-    json_H3_1 = np.array(sol.get("organ3_voxels_bio-adjusted_dosages_fraction_1", calc_H3_1))
-    json_H3_2 = np.array(sol.get("organ3_voxels_bio-adjusted_dosages_fraction_2", calc_H3_2))
+    # 5. Extract JSON Doses (fall back to the calculated doses if a key is missing from older JSONs)
+    dose = {name: [np.array(sol.get(f"{key}_voxels_bio-adjusted_dosages_fraction_{f + 1}", calc[name][f]))
+                   for f in range(N)]
+            for name, key, _, _ in groups}
 
     # --- 6. COMPARE Calculated vs JSON ---
-    def compare_doses(calc, js, name, frac):
-        diff = np.abs(calc - js)
-        mismatch_count = int(np.sum(diff > tol))
-        if mismatch_count > 0:
-            discrepancies[f"{name}_Frac{frac}"] = {
-                "count": mismatch_count,
-                "total": calc.size,
-                "max_diff": diff.max()
-            }
+    for name, *_ in groups:
+        for f in range(N):
+            diff = np.abs(calc[name][f] - dose[name][f])
+            mismatch_count = int(np.sum(diff > tol))
+            if mismatch_count > 0:
+                discrepancies[f"{name}_Frac{f + 1}"] = {"count": mismatch_count, "total": diff.size,
+                                                        "max_diff": diff.max()}
 
-    compare_doses(calc_T_1, json_T_1, "Tumor", 1)
-    compare_doses(calc_T_2, json_T_2, "Tumor", 2)
-    compare_doses(calc_H1_1, json_H1_1, "H1", 1)
-    compare_doses(calc_H1_2, json_H1_2, "H1", 2)
-    compare_doses(calc_H2_1, json_H2_1, "H2", 1)
-    compare_doses(calc_H2_2, json_H2_2, "H2", 2)
-    compare_doses(calc_H3_1, json_H3_1, "H3", 1)
-    compare_doses(calc_H3_2, json_H3_2, "H3", 2)
-
-    # =========================================================================
-    # CRITICAL STEP: Overwrite working dose variables with JSON values
-    # to evaluate the remaining constraints exactly as the solver saw them.
-    # =========================================================================
-    d_T_1, d_T_2 = json_T_1, json_T_2
-    d_H1_1, d_H1_2 = json_H1_1, json_H1_2
-    d_H2_1, d_H2_2 = json_H2_1, json_H2_2
-    d_H3_1, d_H3_2 = json_H3_1, json_H3_2
+    # The remaining constraints are evaluated with the JSON values, exactly as the solver saw them.
+    d_T = dose["Tumor"]
+    phi_bar, phi_underbar = preprocessor.phi_bar, preprocessor.phi_underbar
 
     # --- 7. Evaluate Constraints using JSON values ---
-    # Constraint 3b
-    c3b_1 = d_underbar_F - (preprocessor.phi_underbar_1 * d_T_1)
-    count_3b1 = int(np.sum(c3b_1 > tol))
-    if count_3b1 > 0:
-        violations["3b_Frac1"] = {"count": count_3b1, "total": c3b_1.size,
-                                  "msg": f"d_underbar_F exceeds bio-adjusted dose in Frac 1 (Max dev: {c3b_1.max():.7f})"}
-    c3b_2 = d_underbar_F - (preprocessor.phi_underbar_2 * d_T_2)
-    count_3b2 = int(np.sum(c3b_2 > tol))
-    if count_3b2 > 0:
-        violations["3b_Frac2"] = {"count": count_3b2, "total": c3b_2.size,
-                                  "msg": f"d_underbar_F exceeds bio-adjusted dose in Frac 2 (Max dev: {c3b_2.max():.7f})"}
+    # Constraint 3b (per fraction)
+    for f in range(N):
+        c3b = d_underbar_F - (phi_underbar[f] * d_T[f])
+        count = int(np.sum(c3b > tol))
+        if count > 0:
+            violations[f"3b_Frac{f + 1}"] = {"count": count, "total": c3b.size,
+                                             "msg": f"d_underbar_F exceeds bio-adjusted dose in Frac {f + 1} (Max dev: {c3b.max():.7f})"}
 
-    # Constraint 3d
-    total_bio_dose = (preprocessor.phi_underbar_1 * d_T_1) + (preprocessor.phi_underbar_2 * d_T_2)
+    # Constraint 3d (sum over fractions)
+    total_bio_dose = sum(phi_underbar[f] * d_T[f] for f in range(N))
     c3d = d_underbar - total_bio_dose
     count_3d = int(np.sum(c3d > tol))
     if count_3d > 0:
         violations["3d"] = {"count": count_3d, "total": c3d.size,
                             "msg": f"d_underbar exceeds total bio-adjusted dose (Max dev: {c3d.max():.7f})"}
 
-    # Constraint 3e (Fractional)
-    if hasattr(opt_params, 'd_bar_F_organ_1'):
-        count_3e_1 = int(
-            np.sum(d_H1_1 > opt_params.d_bar_F_organ_1 + tol) + np.sum(d_H1_2 > opt_params.d_bar_F_organ_1 + tol))
-        if count_3e_1 > 0:
-            violations["3e_Organ1"] = {"count": count_3e_1, "total": d_H1_1.size * 2,
-                                       "msg": "Fractional limit exceeded Organ 1."}
+    # Constraints 3e (per fraction) and 3f (total)
+    organ_limits = [("H1", 1, opt_params.d_bar_F_organ_1, opt_params.d_bar_organ_1),
+                    ("H2", 2, opt_params.d_bar_F_organ_2, opt_params.d_bar_organ_2),
+                    ("H3", 3, opt_params.d_bar_F_organ_3, opt_params.d_bar_organ_3)]
+    for name, k, d_bar_F, d_bar in organ_limits:
+        count_3e = int(sum(np.sum(dose[name][f] > d_bar_F + tol) for f in range(N)))
+        if count_3e > 0:
+            violations[f"3e_Organ{k}"] = {"count": count_3e, "total": dose[name][0].size * N,
+                                          "msg": f"Fractional limit exceeded Organ {k}."}
+        count_3f = int(np.sum(sum(dose[name]) > d_bar + tol))
+        if count_3f > 0:
+            violations[f"3f_Organ{k}"] = {"count": count_3f, "total": dose[name][0].size,
+                                          "msg": f"Total limit exceeded Organ {k}."}
 
-        count_3e_2 = int(
-            np.sum(d_H2_1 > opt_params.d_bar_F_organ_2 + tol) + np.sum(d_H2_2 > opt_params.d_bar_F_organ_2 + tol))
-        if count_3e_2 > 0:
-            violations["3e_Organ2"] = {"count": count_3e_2, "total": d_H2_1.size * 2,
-                                       "msg": "Fractional limit exceeded Organ 2."}
+    # Constraints 3c1 / 3c2 (intra-fractional, per fraction)
+    for f in range(N):
+        lhs_3c1 = np.asarray((phi_bar[f] * d_T[f]).reshape(1, T)
+                             - mu_F * preprocessor.M_3c1[f].multiply(d_T[f].reshape(T, 1)))
+        count = int(np.sum(lhs_3c1 > tol))
+        if count > 0:
+            violations[f"3c1_Frac{f + 1}"] = {"count": count, "total": lhs_3c1.size,
+                                              "msg": f"Constraint 3c1 violated Frac {f + 1}. Max dev: {lhs_3c1.max():.7f}"}
 
-        count_3e_3 = int(
-            np.sum(d_H3_1 > opt_params.d_bar_F_organ_3 + tol) + np.sum(d_H3_2 > opt_params.d_bar_F_organ_3 + tol))
-        if count_3e_3 > 0:
-            violations["3e_Organ3"] = {"count": count_3e_3, "total": d_H3_1.size * 2,
-                                       "msg": "Fractional limit exceeded Organ 3."}
+        lhs_3c2 = np.asarray(preprocessor.M_3c2[f].multiply(d_T[f].reshape(1, T))
+                             - mu_F * (phi_bar[f] * d_T[f]).reshape(T, 1))
+        count = int(np.sum(lhs_3c2 > tol))
+        if count > 0:
+            violations[f"3c2_Frac{f + 1}"] = {"count": count, "total": lhs_3c2.size,
+                                              "msg": f"Constraint 3c2 violated Frac {f + 1}. Max dev: {lhs_3c2.max():.7f}"}
 
-        # Constraint 3f (Total)
-        count_3f_1 = int(np.sum((d_H1_1 + d_H1_2) > opt_params.d_bar_organ_1 + tol))
-        if count_3f_1 > 0:
-            violations["3f_Organ1"] = {"count": count_3f_1, "total": d_H1_1.size,
-                                       "msg": "Total limit exceeded Organ 1."}
-
-        count_3f_2 = int(np.sum((d_H2_1 + d_H2_2) > opt_params.d_bar_organ_2 + tol))
-        if count_3f_2 > 0:
-            violations["3f_Organ2"] = {"count": count_3f_2, "total": d_H2_1.size,
-                                       "msg": "Total limit exceeded Organ 2."}
-
-        count_3f_3 = int(np.sum((d_H3_1 + d_H3_2) > opt_params.d_bar_organ_3 + tol))
-        if count_3f_3 > 0:
-            violations["3f_Organ3"] = {"count": count_3f_3, "total": d_H3_1.size,
-                                       "msg": "Total limit exceeded Organ 3."}
-
-    # Constraint 3c1 (Intra-fractional 1)
-    lhs_3c1_1 = np.asarray(
-        (preprocessor.phi_bar_1 * d_T_1).reshape(1, T) - mu_F * preprocessor.M_3c1_1.multiply(d_T_1.reshape(T, 1)))
-    count_3c1_1 = int(np.sum(lhs_3c1_1 > tol))
-    if count_3c1_1 > 0:
-        violations["3c1_Frac1"] = {"count": count_3c1_1, "total": lhs_3c1_1.size,
-                                   "msg": f"Constraint 3c1 violated Frac 1. Max dev: {lhs_3c1_1.max():.7f}"}
-
-    lhs_3c1_2 = np.asarray(
-        (preprocessor.phi_bar_2 * d_T_2).reshape(1, T) - mu_F * preprocessor.M_3c1_2.multiply(d_T_2.reshape(T, 1)))
-    count_3c1_2 = int(np.sum(lhs_3c1_2 > tol))
-    if count_3c1_2 > 0:
-        violations["3c1_Frac2"] = {"count": count_3c1_2, "total": lhs_3c1_2.size,
-                                   "msg": f"Constraint 3c1 violated Frac 2. Max dev: {lhs_3c1_2.max():.7f}"}
-
-    # Constraint 3c2 (Intra-fractional 2)
-    term2_3c2_1 = mu_F * (preprocessor.phi_bar_1 * d_T_1).reshape(T, 1)
-    lhs_3c2_1 = np.asarray(preprocessor.M_3c2_1.multiply(d_T_1.reshape(1, T)) - term2_3c2_1)
-    count_3c2_1 = int(np.sum(lhs_3c2_1 > tol))
-    if count_3c2_1 > 0:
-        violations["3c2_Frac1"] = {"count": count_3c2_1, "total": lhs_3c2_1.size,
-                                   "msg": f"Constraint 3c2 violated Frac 1. Max dev: {lhs_3c2_1.max():.7f}"}
-
-    term2_3c2_2 = mu_F * (preprocessor.phi_bar_2 * d_T_2).reshape(T, 1)
-    lhs_3c2_2 = np.asarray(preprocessor.M_3c2_2.multiply(d_T_2.reshape(1, T)) - term2_3c2_2)
-    count_3c2_2 = int(np.sum(lhs_3c2_2 > tol))
-    if count_3c2_2 > 0:
-        violations["3c2_Frac2"] = {"count": count_3c2_2, "total": lhs_3c2_2.size,
-                                   "msg": f"Constraint 3c2 violated Frac 2. Max dev: {lhs_3c2_2.max():.7f}"}
-
-    # --- 8. NEW: Inter-fractional Homogeneity Evaluation (MCF dual) ---
+    # --- 8. Inter-fractional Homogeneity Evaluation (MCF dual) ---
     print(f"\nEvaluating Inter-fractional Homogeneity constraints (MCF) for mu = {mu}...")
     num_cores = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 8))
     iterable_list = list(range(T))
+    A, edges = create_A(N)
+    d_val = np.vstack(d_T)  # (N, T)
 
     # We ask for all T constraints per voxel to get the total number of pair violations
     parallel_results = Parallel(n_jobs=num_cores, backend="loky")(
         delayed(check_inter_homogeneity_worker)(
-            v, iterable_list, d_T_1, d_T_2,
-            preprocessor.phi_bar_1, preprocessor.phi_bar_2,
-            preprocessor.phi_underbar_1, preprocessor.phi_underbar_2,
-            preprocessor.gamma_matrix, sigma, mu, N=2, tol=tol,v_old = None,
-            max_constraints_per_voxel=T
+            v, iterable_list, d_val, phi_bar, phi_underbar,
+            preprocessor.gamma_matrix, sigma, mu, N, tol, None, T, A, edges
         ) for v in tqdm(iterable_list)
     )
 

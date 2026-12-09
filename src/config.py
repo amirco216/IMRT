@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 import numpy as np
 from cmath import inf
@@ -39,13 +39,22 @@ class OptimizationParameters:
     max_constraint_addition: int = np.inf #or 2000 priority 1
     n_most_violated_constraints_inter: int = 100
     max_row_generation_iterations: int = 50
-    N: int = 2
+    N: int = 2  # number of fractions (any integer >= 1)
     lam: float = 0.5
-    mu_F: float = 1.225 # 1.1, 1.15, 1.2,... priority 3
+    mu_F: float = 1.3 # 1.1, 1.15, 1.2,... priority 3
     mu: float = 1.2
     d_bar_organ_1: float = 60
-    d_bar_F_organ_1: float = d_bar_organ_1/N * 1.1
     d_bar_organ_2: float = 50
-    d_bar_F_organ_2: float = d_bar_organ_2/N * 1.1
     d_bar_organ_3: float = 60
-    d_bar_F_organ_3: float = d_bar_organ_3/N * 1.1
+    # Per-fraction organ limits depend on N, so they are computed after init
+    # (a class-level default would freeze them at the default N).
+    d_bar_F_organ_1: float = field(init=False)
+    d_bar_F_organ_2: float = field(init=False)
+    d_bar_F_organ_3: float = field(init=False)
+
+    def __post_init__(self):
+        if int(self.N) != self.N or self.N < 1:
+            raise ValueError(f"N must be a positive integer, got {self.N}")
+        self.d_bar_F_organ_1 = self.d_bar_organ_1 / self.N * 1.1
+        self.d_bar_F_organ_2 = self.d_bar_organ_2 / self.N * 1.1
+        self.d_bar_F_organ_3 = self.d_bar_organ_3 / self.N * 1.1
