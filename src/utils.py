@@ -407,11 +407,14 @@ def save_run_results(
 ):
     # Folder name based on solution method and constraint count
     folder_name = f"{opt_params.solution_method.name}_{opt_params.n_most_violated_constraints}_{opt_params.homogeneity_solver.name}"
-    is_debug = opt_params.debug
-    if is_debug:
-        folder_path = os.path.join("results", f"mu_F_{opt_params.mu_F}_mu_{opt_params.mu}_H3_debug", folder_name)
-    else:
-        folder_path = os.path.join("results", f"mu_F_{opt_params.mu_F}_mu_{opt_params.mu}_H3", folder_name)
+    # Runs with different N must not overwrite each other. N=2 keeps the original
+    # folder name so existing results and the scrapper paths stay valid.
+    run_dir = f"mu_F_{opt_params.mu_F}_mu_{opt_params.mu}_H3"
+    if opt_params.N != 2:
+        run_dir += f"_N{opt_params.N}"
+    if opt_params.debug:
+        run_dir += "_debug"
+    folder_path = os.path.join("results", run_dir, folder_name)
 
     os.makedirs(folder_path, exist_ok=True)
 

@@ -5,17 +5,37 @@ import re
 import numpy as np
 from pathlib import Path
 
+TUMOR_DOSE_KEY = "tumor_voxels_bio-adjusted_dosages_fraction_{}"
+
+
+def tumor_fraction_doses(solution: dict) -> list[np.ndarray]:
+    """Tumor doses of every fraction saved in a solution, in order (fraction 1..N)."""
+    doses = []
+    while TUMOR_DOSE_KEY.format(len(doses) + 1) in solution:
+        doses.append(np.array(solution[TUMOR_DOSE_KEY.format(len(doses) + 1)]))
+    return doses
+
+
+def homogeneity(doses: np.ndarray) -> float:
+    """max/min ratio of a dose vector (inf if some voxel gets no dose)."""
+    return np.max(doses) / np.min(doses) if np.min(doses) > 0 else float('inf')
+
+
+def fraction_columns(prefix: str, n_fractions: int) -> list[str]:
+    return [f"{prefix}_{f}" for f in range(1, n_fractions + 1)]
+
 
 def generate_master_metrics_csv():
     # Set your exact Linux server path here
     base_results_dir = Path("/data/home/amir.cohen/Summer_Project/results")
     output_csv_filename = base_results_dir / "results_master.csv"
 
-    # Define all the specific columns you requested
-    traits = [
+    # Per-fraction columns (homogeneity_frac_1..N) are added once the largest N is known
+    traits_before_fractions = [
         "experiment_name",
         "mu_F",
         "mu",
+        "N",
         "method",
         "batch_size",
         "total_time_sec",
@@ -24,8 +44,8 @@ def generate_master_metrics_csv():
         "total_variables_added",
         "d_underbar",
         "d_F_underbar",
-        "homogeneity_frac_1",
-        "homogeneity_frac_2",
+    ]
+    traits_after_fractions = [
         "homogeneity_total",
         "time_per_iter_type_1",
         "time_per_iter_type_2",
@@ -34,6 +54,7 @@ def generate_master_metrics_csv():
         "constraints_added_type_2",
         "constraints_added_type_3"
     ]
+    traits = traits_before_fractions + traits_after_fractions
 
     all_results = []
 
@@ -90,18 +111,13 @@ def generate_master_metrics_csv():
             res["d_underbar"] = solution.get("d_underbar", "N/A")
             res["d_F_underbar"] = solution.get("d_underbar_F", "N/A")
 
-            frac1_doses = np.array(solution.get("tumor_voxels_bio-adjusted_dosages_fraction_1", []))
-            frac2_doses = np.array(solution.get("tumor_voxels_bio-adjusted_dosages_fraction_2", []))
+            frac_doses = tumor_fraction_doses(solution)
+            res["N"] = len(frac_doses)
 
-            if len(frac1_doses) > 0 and len(frac2_doses) > 0:
-                total_doses = frac1_doses + frac2_doses
-
-                res["homogeneity_frac_1"] = np.max(frac1_doses) / np.min(frac1_doses) if np.min(
-                    frac1_doses) > 0 else float('inf')
-                res["homogeneity_frac_2"] = np.max(frac2_doses) / np.min(frac2_doses) if np.min(
-                    frac2_doses) > 0 else float('inf')
-                res["homogeneity_total"] = np.max(total_doses) / np.min(total_doses) if np.min(
-                    total_doses) > 0 else float('inf')
+            if frac_doses and all(len(d) > 0 for d in frac_doses):
+                for f, doses in enumerate(frac_doses, start=1):
+                    res[f"homogeneity_frac_{f}"] = homogeneity(doses)
+                res["homogeneity_total"] = homogeneity(np.sum(frac_doses, axis=0))
 
             # --- 3. Extract Log Metrics (Variables and Constraints Added) ---
             if gurobi_log_path.exists():
@@ -162,9 +178,13 @@ def generate_master_metrics_csv():
         print("\nNo valid data processed.")
         return
 
+    # Runs with fewer fractions than the largest N get "N/A" in the missing columns
+    max_n = max((r["N"] for r in all_results if isinstance(r["N"], int)), default=0)
+    traits = traits_before_fractions + fraction_columns("homogeneity_frac", max_n) + traits_after_fractions
+
     # Write the tabular data to the final CSV
     with open(output_csv_filename, "w", newline="", encoding="utf-8") as csvfile:
-        writer = csv.DictWriter(csvfile, fieldnames=traits)
+        writer = csv.DictWriter(csvfile, fieldnames=traits, restval="N/A")
         writer.writeheader()
 
         for r in all_results:

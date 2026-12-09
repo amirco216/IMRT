@@ -13,6 +13,8 @@ try:
 except ImportError:
     print("Warning: Could not import 'utils.py'. Make sure you run this script from the folder containing it.")
 
+from scrapper import tumor_fraction_doses, homogeneity, fraction_columns
+
 
 def generate_metrics_csv():
     # Set your exact Linux server paths here
@@ -38,32 +40,34 @@ def generate_metrics_csv():
     except Exception as e:
         print(f"Warning: Failed to extract phi_hat: {e}\n")
 
-    # Define the traits (columns) we want to track
-    traits = [
-        "experiment_name",
-        "mu_F",
-        "mu",
-        "method",
-        "batch_size",
-        "num_tumor_voxels",
-        "min_phi_hat",  # <-- NEW COLUMN
-        "max_phi_hat",  # <-- NEW COLUMN
-        "d_min",
-        "d_F_min",
-        "homogeneity_frac_1",
-        "homogeneity_frac_2",
-        "homogeneity_total",
-        "exceeds_mu_F_frac_1",
-        "exceeds_mu_F_frac_2",
-        "exceeds_mu_total",
-        "diff_max_min_frac_1",
-        "diff_max_min_frac_2",
-        "diff_max_min_total",
-        "total_generations",
-        "total_constraints_added",
-        "time_seconds",
-        "RAM_MB"
-    ]
+    # Define the traits (columns) we want to track. Per-fraction columns (*_frac_1..N)
+    # are filled in once the largest N among the results is known.
+    def build_traits(n_fractions: int) -> list[str]:
+        return [
+            "experiment_name",
+            "mu_F",
+            "mu",
+            "N",
+            "method",
+            "batch_size",
+            "num_tumor_voxels",
+            "min_phi_hat",
+            "max_phi_hat",
+            "d_min",
+            "d_F_min",
+            *fraction_columns("homogeneity_frac", n_fractions),
+            "homogeneity_total",
+            *fraction_columns("exceeds_mu_F_frac", n_fractions),
+            "exceeds_mu_total",
+            *fraction_columns("diff_max_min_frac", n_fractions),
+            "diff_max_min_total",
+            "total_generations",
+            "total_constraints_added",
+            "time_seconds",
+            "RAM_MB"
+        ]
+
+    traits = build_traits(0)
 
     all_results = []
 
@@ -125,28 +129,24 @@ def generate_metrics_csv():
             res["d_min"] = solution.get("d_underbar", "N/A")
             res["d_F_min"] = solution.get("d_underbar_F", "N/A")
 
-            frac1_doses = np.array(solution.get("tumor_voxels_bio-adjusted_dosages_fraction_1", []))
-            frac2_doses = np.array(solution.get("tumor_voxels_bio-adjusted_dosages_fraction_2", []))
+            frac_doses = tumor_fraction_doses(solution)
+            res["N"] = len(frac_doses)
+            res["num_tumor_voxels"] = len(frac_doses[0]) if frac_doses else 0
 
-            num_tumor_voxels = len(frac1_doses)
-            res["num_tumor_voxels"] = num_tumor_voxels
-
-            if len(frac1_doses) > 0 and len(frac2_doses) > 0:
-                total_doses = frac1_doses + frac2_doses
+            if frac_doses and all(len(d) > 0 for d in frac_doses):
+                total_doses = np.sum(frac_doses, axis=0)
 
                 # Calculate Standard Ratio Homogeneity
-                hom_f1 = np.max(frac1_doses) / np.min(frac1_doses) if np.min(frac1_doses) > 0 else float('inf')
-                hom_f2 = np.max(frac2_doses) / np.min(frac2_doses) if np.min(frac2_doses) > 0 else float('inf')
-                hom_tot = np.max(total_doses) / np.min(total_doses) if np.min(total_doses) > 0 else float('inf')
-
-                res["homogeneity_frac_1"] = hom_f1
-                res["homogeneity_frac_2"] = hom_f2
+                hom_tot = homogeneity(total_doses)
                 res["homogeneity_total"] = hom_tot
-
-                # Check if it exceeds allowed mu values
-                if isinstance(mu_F, float):
-                    res["exceeds_mu_F_frac_1"] = "YES" if round(hom_f1, 4) > mu_F else "NO"
-                    res["exceeds_mu_F_frac_2"] = "YES" if round(hom_f2, 4) > mu_F else "NO"
+                for f, doses in enumerate(frac_doses, start=1):
+                    hom_f = homogeneity(doses)
+                    res[f"homogeneity_frac_{f}"] = hom_f
+                    # Check if it exceeds allowed mu_F
+                    if isinstance(mu_F, float):
+                        res[f"exceeds_mu_F_frac_{f}"] = "YES" if round(hom_f, 4) > mu_F else "NO"
+                    # Calculate Difference Homogeneity (Max - Min)
+                    res[f"diff_max_min_frac_{f}"] = np.max(doses) - np.min(doses)
 
                 if isinstance(mu, float):
                     if mu == 1.0:
@@ -156,9 +156,6 @@ def generate_metrics_csv():
                 elif mu == "N/A":
                     res["exceeds_mu_total"] = "N/A"
 
-                # Calculate Difference Homogeneity (Max - Min)
-                res["diff_max_min_frac_1"] = np.max(frac1_doses) - np.min(frac1_doses)
-                res["diff_max_min_frac_2"] = np.max(frac2_doses) - np.min(frac2_doses)
                 res["diff_max_min_total"] = np.max(total_doses) - np.min(total_doses)
 
             # --- 2. Extract Generation Metrics directly from run_process.log ---
@@ -190,9 +187,13 @@ def generate_metrics_csv():
         print("\nNo valid data processed.")
         return
 
+    # Runs with fewer fractions than the largest N get "N/A" in the missing columns
+    max_n = max((r["N"] for r in all_results if isinstance(r["N"], int)), default=0)
+    traits = build_traits(max_n)
+
     # Write the tabular data to a CSV
     with open(output_csv_filename, "w", newline="", encoding="utf-8") as csvfile:
-        writer = csv.DictWriter(csvfile, fieldnames=traits)
+        writer = csv.DictWriter(csvfile, fieldnames=traits, restval="N/A")
         writer.writeheader()
 
         for r in all_results:

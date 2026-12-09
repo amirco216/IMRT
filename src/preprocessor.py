@@ -9,13 +9,15 @@ logger = logging.getLogger(__name__)
 
 
 class Preprocessor:
-    def __init__(self, filepath: str, N: int = 2):
+    def __init__(self, filepath: str, N: int):
         """
         N is the number of fractions. Per-fraction quantities are stored with the fraction
         as the first index (0-based): phi_bar[f], phi_underbar[f], M_3c1[f], M_3c2[f] belong
         to fraction f+1.
         """
-        self._N = N
+        if int(N) != N or N < 1:
+            raise ValueError(f"N must be a positive integer, got {N}")
+        self._N = int(N)
         self._D, self._phi_hat, self._voxel_positions, self._tumor_voxels, self._H_1_voxels, self._H_2_voxels, self._H_3_voxels = utils.load_liver_data_mat(
             filepath)
         self._voxel_distance_matrix = utils.compute_voxel_distance_matrix(self._voxel_positions)
